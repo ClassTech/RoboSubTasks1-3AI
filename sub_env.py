@@ -35,6 +35,7 @@ plus time_s and energy. Collisions always end an episode, and so does
 surfacing (as in a RoboSub run): coming back up to SURFACE_DEPTH_M after
 having been below SUBMERGED_DEPTH_M.
 """
+import os
 import random
 from typing import Callable, List, Optional
 
@@ -47,6 +48,15 @@ from core_types import ThrusterCommands
 from observation import ObservationBuilder
 from sensor_model import SensorReadings
 from sim_core import SubSim
+
+
+def make_controller():
+    """The low-level controller: SetpointController, or the MPC experiment (mpc_controller.py) when the
+    environment variable SUB_CONTROLLER is "mpc"."""
+    if os.environ.get("SUB_CONTROLLER") == "mpc":
+        from mpc_controller import MPCController
+        return MPCController()
+    return SetpointController()
 
 HEADING_CHANGE_DEG = 45.0
 SUBMERGED_DEPTH_M = 0.3     # Below this, the sub counts as having dived (episodes can start near the surface)
@@ -78,7 +88,7 @@ class SubTaskEnv(gym.Env):
         self.progress_weight, self.timeout_penalty = progress_weight, timeout_penalty
         self.randomize = randomize
         self.dynamics = {}   # The factors drawn for this episode (empty when not randomizing)
-        self.controller = SetpointController()
+        self.controller = make_controller()
         self.on_physics_step = None   # Optional callback(env, thruster_commands) after each physics step, for viewers
         self.end_on_complete = True   # False keeps flying past success (done-detector data collection)
         self.core = SubSim(detector_mode=detector_mode, course=self.COURSE, log=None)
