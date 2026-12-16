@@ -1,5 +1,6 @@
 <meta charset="utf-8">
 <title>RoboSub Tasks 1–3</title>
+<meta name="claude:search" content="A project page for a simulated RoboSub submarine that flies tasks 1 to 3 (gate, slalom, turnaround and a victory dance) with learned skills. Visitors watch videos of scripted and learned runs, compare success rates and times on 300 test starts, and see how much training compute it took. Also covers swapping the PID control loops for model-predictive control.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Source+Sans+3:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -168,21 +169,35 @@ header p .repo { font: 600 0.95rem/1 var(--mono); }
     <p class="note">The scripted and learned missions are even within the noise of 300 starts; the learned one is about 15 s faster. The sub's mass, an estimate from its parts, went from 4 kg to 7.5 kg in November. The learned skills had led the scripted mission at 4 kg, 289 to 281, and needed fine-tuning at 7.5 kg, where they coasted into poles. The scripted mission flew the heavier sub as well as ever.</p>
   </section>
 
+  <section aria-labelledby="mpc">
+    <h2 id="mpc">A smarter control loop</h2>
+    <p>The skills only choose targets: a turn, a depth, a forward thrust. Simple control loops (PID) turn those into thruster commands. In December the loops were swapped for model-predictive control (MPC). Twenty times a second, it plans the next 1.5 s of thrust from a model of the sub, including the half second the thrusters take to spin up. It runs in about 2 ms on the sub's Raspberry Pi 5.</p>
+    <article class="run">
+      <video src="learned_dance_mpc.mp4" poster="learned_dance_mpc.jpg" controls muted playsinline preload="metadata"></video>
+      <div class="text">
+        <h3>The same skills, on the MPC</h3>
+        <p>Nothing was retrained. The PID loops wobble while holding a heading, and a dance stop only counts while the sub turns slower than 5°/s. The MPC brakes early instead of overshooting and correcting, so the stops hold.</p>
+        <p class="stat">This run (seed 10002): <b>success, 196 s, 16 of 16 stops</b><br>300 test starts: <b>278–284</b>, typically ~192 s; <b>96–98%</b> scored all 16 stops (PID: 77%)</p>
+      </div>
+    </article>
+    <p class="note">An MPC can also plan toward where the targets are heading. That made the sub weave into the poles, because the skills change their targets ten times a second. Fine-tuning the skills on it didn't make up the difference, so that option is off.</p>
+  </section>
+
   <section aria-labelledby="compute">
     <h2 id="compute">How much computing the training took</h2>
     <div class="compute">
       <div style="display:grid;gap:0.75rem">
-        <div class="big">≈ 55 h<small>on one desktop</small></div>
-        <p>The training ran on a single 10-core Intel i9-10910 iMac, with no GPU. Each training run drove 9 simulators in parallel, and usually two runs shared the machine. That keeps all its cores busy for about 55 hours, or roughly <b>550 core-hours</b>.</p>
-        <p class="note">This is an estimate from the training logs of the 74 PPO runs still on disk (103 run-hours, about 51 hours of machine time) plus 2 hours of dance imitation. It leaves out the done detectors and the scoring, which took minutes each. Most of the time went to experiments. The chain of runs behind the final policies took about 25 hours, including the fine-tuning for the 7.5 kg sub.</p>
+        <div class="big">≈ 66 h<small>on one desktop</small></div>
+        <p>The training ran on a single 10-core Intel i9-10910 iMac, with no GPU. Each training run drove 9 simulators in parallel, and usually two runs shared the machine. That keeps all its cores busy for about 66 hours, or roughly <b>660 core-hours</b>.</p>
+        <p class="note">This is an estimate from the training logs of the 83 PPO runs still on disk (141 run-hours, about 64 hours of machine time) plus 2 hours of dance imitation. That includes 13 hours fine-tuning on the MPC. It leaves out the done detectors and the scoring, which took minutes each. Most of the time went to experiments. The chain of runs behind the final policies took about 25 hours, including the fine-tuning for the 7.5 kg sub.</p>
       </div>
       <div class="bars" aria-label="Run-hours by skill">
         <p class="stat" style="margin-bottom:0.25rem">Run-hours by skill, all experiments</p>
-        <div class="bar"><span>Gate</span><div class="track"><div class="fill" style="width:13%"></div></div><span class="h">5 h</span></div>
-        <div class="bar"><span>Slalom</span><div class="track"><div class="fill" style="width:84%"></div></div><span class="h">32 h</span></div>
-        <div class="bar"><span>Turnaround</span><div class="track"><div class="fill" style="width:100%"></div></div><span class="h">38 h</span></div>
-        <div class="bar"><span>Dance (PPO)</span><div class="track"><div class="fill dance" style="width:74%"></div></div><span class="h">28 h</span></div>
-        <div class="bar"><span>Dance (imitation)</span><div class="track"><div class="fill dance" style="width:5%"></div></div><span class="h">2 h</span></div>
+        <div class="bar"><span>Gate</span><div class="track"><div class="fill" style="width:19%"></div></div><span class="h">10 h</span></div>
+        <div class="bar"><span>Slalom</span><div class="track"><div class="fill" style="width:91%"></div></div><span class="h">49 h</span></div>
+        <div class="bar"><span>Turnaround</span><div class="track"><div class="fill" style="width:100%"></div></div><span class="h">54 h</span></div>
+        <div class="bar"><span>Dance (PPO)</span><div class="track"><div class="fill dance" style="width:52%"></div></div><span class="h">28 h</span></div>
+        <div class="bar"><span>Dance (imitation)</span><div class="track"><div class="fill dance" style="width:4%"></div></div><span class="h">2 h</span></div>
         <p class="note">PPO alone never learned the dance well. Eight short rounds of imitating a hand-written controller did, in about 2 hours.</p>
       </div>
     </div>

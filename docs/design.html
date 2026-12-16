@@ -86,7 +86,7 @@
   <div class="kicker">Design document</div>
   <h1>RoboSubTasks1-3AI</h1>
   <p class="dek">Learned skills, trained in simulation, for the first three RoboSub tasks: through one side of the divided gate, a victory dance, a three-set slalom on the same side, and the whole thing in reverse back to the start. What each piece does, and why it ended up that way.</p>
-  <div class="meta">Updated November 24, 2026 · Douglas Johnson · Lives in the repo at <code>docs/design.html</code>; the step-by-step log is in <code>PLAN.md</code> · Built on RoboSubQualAI, whose design document covers the qualification run</div>
+  <div class="meta">Updated December 16, 2026 · Douglas Johnson · Lives in the repo at <code>docs/design.html</code>; the step-by-step log is in <code>PLAN.md</code> · Built on RoboSubQualAI, whose design document covers the qualification run</div>
 </header>
 
 <nav class="toc" aria-label="Contents">
@@ -99,6 +99,7 @@
     <li><a href="#sensing">Sensing</a></li>
     <li><a href="#perception">Perception and the observation</a></li>
     <li><a href="#control">Low-level control</a></li>
+    <li><a href="#mpc">An MPC alternative</a></li>
     <li><a href="#networks">The neural networks</a></li>
     <li><a href="#training">How training works</a></li>
     <li><a href="#scripted">The scripted mission</a></li>
@@ -122,7 +123,7 @@
     <tr class="hl"><td>Learned</td><td class="num">282 (94.0%)</td><td class="num">~120 s</td></tr>
   </tbody>
 </table></div>
-<p>The two are even within the noise of 300 starts; the learned mission is about 15 s faster. (At the earlier 4 kg estimate the learned mission led, 289 to 281. The heavier sub cost the learned skills collisions until they were fine-tuned for it; the scripted mission flew it as well as ever.) With the dance, on the same starts, the learned mission succeeds 287 times in about 225 s, and 230 of the dances (77%) are complete. The dance's points are extra, so a dance cut short doesn't fail the run. The skills, each judged on its own:</p>
+<p>The two are even within the noise of 300 starts; the learned mission is about 15 s faster. (At the earlier 4 kg estimate the learned mission led, 289 to 281. The heavier sub cost the learned skills collisions until they were fine-tuned for it; the scripted mission flew it as well as ever.) With the dance, on the same starts, the learned mission succeeds 287 times in about 225 s, and 230 of the dances (77%) are complete. The dance's points are extra, so a dance cut short doesn't fail the run. On a model-predictive controller in place of the PID loops (<a href="#mpc">below</a>), with the same skills untrained for it, 294 of 300 dances are complete, the mission scores the same, and it finishes about 30 s sooner. The skills, each judged on its own:</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Skill</th><th>Job</th><th class="num">Success on its test starts</th></tr></thead>
   <tbody>
@@ -303,7 +304,47 @@
   <li><strong>Mixer:</strong> forward, sideways, yaw, heave and roll efforts into the six thrusters. The horizontal group is scaled down on its own if any command exceeds 1, so hard turning can't steal vertical thrust.</li>
 </ul>
 <p>Each skill limits its depth targets to keep clear of the course: the gate 1.25–1.65 m (below the top bar, at most 1.1 m deep, and high enough above the floor to range the pole feet), the slalom and turnaround 1.0–1.45 m (within the floating poles' span), the dance 1.0–1.8 m (it rolls deep: rolling uses all the vertical thrust and the sub rises about 0.1 m/s).</p>
+<p>A model-predictive controller can replace the depth and heading loops (<a href="#mpc">An MPC alternative</a>); the PID loops above are still the default.</p>
 <p>One SIM ONLY helper in the scripted tasks damps sideways motion using the simulator's true velocity, which the real sub can't measure. It must turn that velocity by the true heading: turned by the measured one, off up to 15°, it read forward speed as sideways and pushed the sub off its line.</p>
+
+<h2 id="mpc">An MPC alternative (<code>mpc_controller.py</code>)</h2>
+<p>An experiment, December 2026: model-predictive control in place of the depth PID and heading PD, behind the same interface (<code>SUB_CONTROLLER=mpc</code>; the PID stays the default). Twenty times a second it plans the next 1.5 s of thruster effort from a model of the sub, and follows the plan between solves.</p>
+<ul>
+  <li><strong>Model:</strong> depth and vertical speed, heading and yaw rate, from the nominal mass, buoyancy, thrust, lever arms and drag (quadratic drag linearized at the present speed). It also tracks the thrusters' present effort, because of the 0.5 s ramp.</li>
+  <li><strong>Cost:</strong> weighted depth, heading and speed errors, plus a cost on changing effort quickly.</li>
+  <li><strong>Limits:</strong> the vertical pair's room after roll, each corner thruster's ±1, and the ramp's rate. The PID loops can't respect limits like these; they saturate.</li>
+  <li><strong>Solving it on a Pi:</strong> the plan's effort rates change only at 7 points over the 1.5 s (21 unknowns), and a small dual active-set solver (Goldfarb–Idnani) in numpy finds the exact optimum. A solve takes 0.6 ms on the development machine, about 2 ms expected on the Pi 5, of a 50 ms period. The first version used OSQP and scipy: 7.7 ms, about 25 ms on the Pi 5, and training on it ran 8 times slower than on the PID (now 3 times).</li>
+</ul>
+<h3>Against the PID (<code>tools/compare_controllers.py</code>, 40 subs with varied dynamics)</h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>Test</th><th class="num">PID</th><th class="num">MPC</th></tr></thead>
+  <tbody>
+    <tr><td>0.5 m depth step: settles in</td><td class="num">2.0 s, no overshoot</td><td class="num">2.4 s, 0.7 cm overshoot</td></tr>
+    <tr><td>90° turn: settles in</td><td class="num">4.65 s</td><td class="num">3.3 s</td></tr>
+    <tr><td>90° turn while rising 0.3 m: settles in</td><td class="num">4.3 s</td><td class="num">3.2 s</td></tr>
+    <tr><td>20 s hold: peak yaw rate</td><td class="num">11.2°/s</td><td class="num">3.6°/s</td></tr>
+    <tr><td>20 s hold: depth error (RMS)</td><td class="num">1.2 cm</td><td class="num">0.4 cm</td></tr>
+    <tr><td>20 s hold: thruster energy</td><td class="num">2.46</td><td class="num">0.57</td></tr>
+    <tr><td>Full surge: heading drift</td><td class="num">0.7°</td><td class="num">1.6°</td></tr>
+  </tbody>
+</table></div>
+<p>It turns and holds much better. It knows the thrusters lag, so it brakes early instead of overshooting and correcting; the PD loop's wobble in a hold is exactly that correcting. Depth steps are a little slower (it has no integral term), and full surge pushes the heading more because the model leaves out surge's effect on yaw. Both are small, and weren't worth fixing.</p>
+<h3>In the mission, with the same skills (no retraining)</h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>Seeds 20000–20299 unless marked</th><th class="num">PID</th><th class="num">MPC</th></tr></thead>
+  <tbody>
+    <tr><td>Mission without the dance</td><td class="num">282/300, ~120 s</td><td class="num">287/300, ~118 s</td></tr>
+    <tr class="hl"><td>Mission with the dance</td><td class="num">287/300, ~225 s</td><td class="num">278–284/300, ~192 s</td></tr>
+    <tr class="hl"><td>Full dances in the mission</td><td class="num">230 (77%)</td><td class="num">289–294 (96–98%)</td></tr>
+    <tr><td>Dance alone, hand-flown teacher, nominal / varied (100 starts)</td><td class="num">85% / 54%</td><td class="num">100% / 100%</td></tr>
+    <tr><td>Dance alone, learned <code>tdance_bc8</code>, nominal / varied</td><td class="num">70% / 45%</td><td class="num">100% / 100%</td></tr>
+  </tbody>
+</table></div>
+<p>The mission scores are even within the noise of 300 starts (about ±4). The dance is where it shows: a stop counts only while the sub turns slower than 5°/s, and the PID's hold wobble, up to 11–15°/s, broke stops. The two MPC rows are the OSQP and numpy versions.</p>
+<h3>Preview, and why it's off</h3>
+<p>The MPC can plan toward where the rate-limited targets are going (preview), not just where they are now. In step tests that made turns faster (3.1 s). In the mission it was a disaster: 196/300, with 78 collisions. The skills set a new heading target every 0.1 s relative to the present heading, often flipping between full left and full right. With preview the MPC committed hard to each target as if it would stay put, the heading swung ±15° instead of ±5°, and the sub weaved into the poles. Without preview it tracks the present target, as the PID does, and the skills get the response they trained on.</p>
+<p>Fine-tuning the gate, slalom and turnaround on the MPC with preview on (<code>tools/mpc_round.sh</code>, about 14 hours for nine runs) recovered most of it, but not enough: 268–275/300 against 282 without preview on the same starts (seeds 10000+), and 267 on fresh starts, with no gain in time. Preview pays off only when the commands hold still long enough to plan toward, and these skills' commands don't.</p>
+<p>The fine-tunes also tried a cost on changing the action from one step to the next (<code>train.py --action-change-penalty</code>), to calm that flipping. It changed nothing. The policies' outputs sit past ±1 much of the time (surge half the time past 1.3), and with training's ±0.1 exploration every sample clips to the same command, so PPO sees no difference to learn from. Smoothing them would take a structural change (filtered actions, or outputs squashed to ±1) and longer training.</p>
 
 <h2 id="networks">The neural networks</h2>
 <p>Each skill has two small networks, an actor (the policy) and a critic (its estimate of the reward to come), each with two hidden layers of 128 tanh neurons. Only the actors would run on the sub.</p>
@@ -615,6 +656,9 @@
 <p><strong>A teacher can see what the student can't; its labels mustn't contradict.</strong> The teacher saw the judges' count, the student only its own. Where the two disagreed by a step, one observation got both labels and the student split the difference. Make the student's view of "done" lag the truth, and have the teacher wait for it.</p>
 <p><strong>Count more strictly than the judges.</strong> They check every physics step; the sub's gyro reads at 10 Hz and misses spikes between readings. A margin on the sub's own count took the dance from 40% to 78%.</p>
 <p><strong>Check what each step leaves for the next.</strong> The dance itself didn't fail; it left the sub 0.4 m deeper, and the way back, minutes later, failed three times as often. Compare with and without on the same starts to see it.</p>
+<p><strong>A better inner loop can break a learned outer loop.</strong> The MPC beat the PID on every step test, and with preview on it dropped the mission from 282 to 196. The policies had learned the PID's response; a controller that responds faster and plans ahead changes the system they act on. Test a new inner loop under the policies, not just on steps.</p>
+<p><strong>A penalty can't reach a saturated output.</strong> If the policy's output sits past the action limit, every exploring sample clips to the same action and pays the same cost, so there's nothing to learn. Check where the outputs sit before adding a cost on them.</p>
+<p><strong>Make it fast enough to train on, not just to run.</strong> The first MPC fit the Pi's budget only marginally, and made training eight times slower. Holding the plan's inputs over a few blocks and a small exact solver made it ten times faster, at no cost in behavior.</p>
 <p><strong>Carried over from the qualification project:</strong> confirm detections over several frames; don't trust ranges the sensors can't support; watch for outputs pinned past their ±1 limit; watch runs, not just scores; learn "when" by supervision, not reward.</p>
 </div>
 
@@ -644,10 +688,10 @@
   <tbody>
     <tr><td>Settings and course</td><td><code>config.py</code> (<code>TasksConfig</code>), <code>course.py</code></td></tr>
     <tr><td>Simulation</td><td><code>sim_core.py</code>, <code>collision.py</code>, <code>sensor_model.py</code>, <code>detector_model.py</code></td></tr>
-    <tr><td>Perception, observation, control (Pi)</td><td><code>tasks_perception.py</code>, <code>tasks_observation.py</code>, <code>perception.py</code>, <code>controller.py</code></td></tr>
+    <tr><td>Perception, observation, control (Pi)</td><td><code>tasks_perception.py</code>, <code>tasks_observation.py</code>, <code>perception.py</code>, <code>controller.py</code>, <code>mpc_controller.py</code></td></tr>
     <tr><td>Skills and training</td><td><code>sub_env.py</code>, <code>tasks_gate_env.py</code>, <code>tasks_slalom_env.py</code>, <code>tasks_turnaround_env.py</code>, <code>tasks_dance_env.py</code>, <code>envs.py</code>, <code>train.py</code>, <code>tools/imitate_dance.py</code></td></tr>
     <tr><td>Missions</td><td><code>tasks_mission.py</code> (scripted and learned, and the judging), <code>ai/tasks/course_tasks.py</code>, <code>main.py</code>, <code>simulator.py</code>, <code>done_detector.py</code></td></tr>
-    <tr><td>Display and tools</td><td><code>sim_view.py</code>, <code>watch.py</code>, <code>tools/eval_gate.py</code>, <code>tools/score_tasks_mission.py</code>, <code>tools/score_gate_starts.py</code>, <code>tools/train_done_detector.py</code>, <code>tools/expand_slalom_obs.py</code>, <code>tools/check_tasks_perception.py</code></td></tr>
+    <tr><td>Display and tools</td><td><code>sim_view.py</code>, <code>watch.py</code>, <code>tools/eval_gate.py</code>, <code>tools/score_tasks_mission.py</code>, <code>tools/score_gate_starts.py</code>, <code>tools/train_done_detector.py</code>, <code>tools/expand_slalom_obs.py</code>, <code>tools/check_tasks_perception.py</code>, <code>tools/compare_controllers.py</code>, <code>tools/score_dance.py</code>, <code>tools/mpc_round.sh</code></td></tr>
   </tbody>
 </table></div>
 <p>The qualification course and its skills are still in the repo (<code>--course prequal</code>, <code>gate_env.py</code>, <code>orbit_env.py</code>, <code>mission.py</code>).</p>
@@ -667,8 +711,8 @@
   <li>Measure roll on the real sub: how fast it rights itself from a tilt. The righting moment, roll inertia and drag are guesses; the dance trained across ±50% of the guess.</li>
   <li>Measure the real sub's speed, which would calibrate the drag, and weigh it (the 7.5 kg is an estimate from the parts).</li>
   <li>The slalom: 15 of the 18 failures left at 7.5 kg, out and back.</li>
-  <li>The dance's stalls: about one in ten counts a heading stop the judges didn't and carries on without them.</li>
-  <li>Optional: retrain the other skills on the halved heading gains, smoother at the real thrust.</li>
+  <li>The dance's stalls on the PID: about one in ten counts a heading stop the judges didn't and carries on without them. On the MPC, 2–4 in 100.</li>
+  <li>Smoother skills: filter the actions in the environment, or squash the outputs to ±1, and train from there; then try the MPC's preview again.</li>
   <li>Export the actors to numpy for the Pi. The camera model ignores roll (the viewer turns the picture), which matters only if a skill ever uses the camera while rolled.</li>
 </ul>
 
