@@ -76,6 +76,9 @@ class SubTaskEnv(gym.Env):
     ACTION_DIM = 3           # 4 adds sway
     MIN_TARGET_DEPTH_M = None   # If set, the policy can't command a shallower target depth (a safety limit)
     MAX_TARGET_DEPTH_M = None   # ...or a deeper one
+    # Reward cost per squared change of the action from one step to the next (a training option: the skills
+    # learned to flip turn and surge between full left/right, forward/back, about twice a second). 0 = none.
+    action_change_penalty = 0.0
 
     def __init__(self, detector_mode: str = "perfect", control_period: float = 0.1,
                  max_seconds: float = 60.0, energy_penalty: float = 0.05, time_penalty: float = 0.01,
@@ -200,8 +203,10 @@ class SubTaskEnv(gym.Env):
         def driver(r: SensorReadings, detections, dt: float) -> ThrusterCommands:
             return self.controller.update(dt, r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y,
                                           r.imu.gyro_z, self.target_heading, self.target_depth, surge, sway)
+        change_cost = self.action_change_penalty * float(np.sum((a - self.last_action) ** 2))
         self.last_action = a
-        return self.step_with_driver(driver)
+        obs, reward, terminated, truncated, info = self.step_with_driver(driver)
+        return obs, reward - change_cost, terminated, truncated, info
 
     def new_crossings(self) -> list:
         """Gate-plane crossings since the last call (for _physics_outcome)."""

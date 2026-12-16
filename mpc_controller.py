@@ -2,13 +2,15 @@
 """
 A model-predictive controller (MPC) for depth and heading: a drop-in for
 controller.SetpointController, to compare against the PID depth loop, PD heading
-loop and mixer. EXPERIMENT (2026-12): needs scipy and osqp, so it doesn't run on
-the Pi as it stands (controller.py is numpy-only).
+loop and mixer. numpy only, like controller.py, so it runs on the Pi (a solve is
+~1 ms on a desktop: see tools/compare_controllers.py).
 
 Every SOLVE_PERIOD_S it plans the next HORIZON_S: thruster efforts that bring
 depth and heading to their targets, from a model of the sub (the nominal
 config.SimulationConfig, linearized at the present state), subject to the
-thrusters' limits and their 0.5 s ramp. Between solves it follows the plan.
+thrusters' limits and their 0.5 s ramp. Between solves it follows the plan. The
+plan's rates change only at a few points (BLOCKS), and the small quadratic program
+is solved exactly by solve_qp (Goldfarb-Idnani's dual active-set method).
 
 The model (z down, heading positive left, efforts in -1..1 as in mix()):
   depth    z' = w,   w' = (2F (h cos roll - sway sin roll) - drag(w) - buoyancy) / m
@@ -27,9 +29,6 @@ import math
 import os
 
 import numpy as np
-import osqp
-import scipy.sparse as sp
-from scipy.linalg import expm
 
 from config import SimulationConfig
 from controller import ControllerGains, angle_diff
@@ -37,6 +36,7 @@ from core_types import ThrusterCommands
 
 SOLVE_PERIOD_S = 0.05
 HORIZON_S = 1.5
+BLOCKS = (1, 1, 2, 2, 4, 8, 12)   # The plan's rates change only between these runs of steps: 7 x 3 unknowns, not 30 x 3
 COS_45 = 0.7071
 # Cost weights, per unit of each state squared (m, m/s, rad, rad/s, effort) and per (effort/s)^2 of the rates
 Q = dict(z=200.0, w=20.0, psi=50.0, r=2.0, h=0.0, y=0.5, s=5.0)
@@ -62,7 +62,18 @@ class MPCController:
         self.drag_heave, self.drag_yaw = c.heaveDragCoeff, c.angularDragCoeff_Z
         self.buoyancy = c.subVolume * c.waterDensity * c.gravity - c.subMass * c.gravity
         self.rate_max = 1.0 / c.thrusterRampSec
-        self.n = round(HORIZON_S / SOLVE_PERIOD_S)
+        self.n = n = round(HORIZON_S / SOLVE_PERIOD_S)
+        assert sum(BLOCKS) == n
+        # Fixed parts of the plan: which steps' rates each block holds, the weights, the ramp's rows
+        self._k, self._j = np.tril_indices(n)
+        hold = np.zeros((n, len(BLOCKS)))
+        hold[np.arange(n), np.repeat(np.arange(len(BLOCKS)), BLOCKS)] = 1.0
+        self._t = np.kron(hold, np.eye(N_U))
+        q = np.array([Q["z"], Q["w"], Q["psi"], Q["r"], Q["h"], Q["y"], Q["s"], 0.0])
+        self._q = np.tile(q, n)
+        self._q[-N_X:] *= TERMINAL_SCALE
+        self._r = R_RATE * self._t.T @ self._t
+        self._ramp_rows = np.kron(np.eye(len(BLOCKS)), np.array([[0.0, 1.0, COS_45], [0.0, 1.0, -COS_45], [1.0, 0.0, 0.0]]))
         self.solve_times = []
         self.reset()
 
@@ -100,54 +111,41 @@ class MPCController:
                surge: float, sway: float, roll: float):
         n = self.n
         ad, bd = self._discrete(x0[W], x0[RATE], roll_rad, sway)
-        # Stack the predictions: X = Sx x0 + Su U, for X = (x_1 .. x_n), U = (u_0 .. u_{n-1})
-        sx, su = np.zeros((n * N_X, N_X)), np.zeros((n * N_X, n * N_U))
-        powers = [np.eye(N_X)]
-        for _ in range(n):
-            powers.append(ad @ powers[-1])
-        impulse = [p @ bd for p in powers]
+        # Predictions X = Sx x0 + Su U (X = x_1 .. x_n), then U = T V: the rates held over BLOCKS
+        powers = np.empty((n + 1, N_X, N_X))
+        powers[0] = np.eye(N_X)
         for k in range(n):
-            sx[k * N_X:(k + 1) * N_X] = powers[k + 1]
-            for j in range(k + 1):
-                su[k * N_X:(k + 1) * N_X, j * N_U:(j + 1) * N_U] = impulse[k - j]
-        q = np.diag([Q["z"], Q["w"], Q["psi"], Q["r"], Q["h"], Q["y"], Q["s"], 0.0])
-        qs = np.kron(np.eye(n), q)
-        qs[-N_X:, -N_X:] *= TERMINAL_SCALE
-        ref = np.zeros(n * N_X)
-        ref[Z::N_X], ref[PSI::N_X], ref[ONE::N_X] = z_ref, psi_ref, 1.0
-        dev = sx @ x0 - ref
-        hess = su.T @ qs @ su + R_RATE * np.eye(n * N_U)
-        grad = su.T @ qs @ dev
-        # Constraints, on every predicted effort: the vertical pair's room after roll, and each corner thruster
-        rows, lo, hi = [], [], []
-        room = 1.0 - min(1.0, abs(roll))
+            powers[k + 1] = ad @ powers[k]
+        sx = powers[1:].reshape(n * N_X, N_X)
+        impulse = powers[:n] @ bd                                    # A^i B, i = 0 .. n-1
+        su4 = np.zeros((n, n, N_X, N_U))
+        su4[self._k, self._j] = impulse[self._k - self._j]
+        su = su4.transpose(0, 2, 1, 3).reshape(n * N_X, n * N_U) @ self._t
         base = sx @ x0
-        for k in range(n):
-            def eff(i):
-                return su[k * N_X + i], base[k * N_X + i]
-            g, c0 = eff(H)
-            rows.append(g); lo.append(-room - c0); hi.append(room - c0)
-            gy, cy = eff(Y)
-            gs, cs = eff(S)
-            for e_s, e_y in ((-1, -1), (1, 1), (1, -1), (-1, 1)):   # hfl, hfr, hal, har
-                fixed = surge * COS_45 + e_s * sway * COS_45 + e_s * COS_45 * cs + e_y * cy
-                rows.append(e_s * COS_45 * gs + e_y * gy); lo.append(-1.0 - fixed); hi.append(1.0 - fixed)
-        # The ramp: each thruster's command moves at most rate_max per second
-        for k in range(n):
-            for e_s, e_y in ((1, 1), (1, -1)):
-                row = np.zeros(n * N_U)
-                row[k * N_U + 1], row[k * N_U + 2] = e_y, e_s * COS_45
-                rows.append(row); lo.append(-self.rate_max); hi.append(self.rate_max)
-            row = np.zeros(n * N_U); row[k * N_U] = 1.0
-            rows.append(row); lo.append(-self.rate_max); hi.append(self.rate_max)
-        a = np.array(rows)
-        solver = osqp.OSQP()
-        solver.setup(sp.csc_matrix(np.triu(hess)), grad, sp.csc_matrix(a), np.array(lo), np.array(hi),
-                     verbose=False, eps_abs=1e-4, eps_rel=1e-4, max_iter=4000, polishing=False)
-        result = solver.solve()
-        if result.x is None or result.info.status_val not in (1, 2):   # Solved, or solved inaccurate
-            return np.zeros(N_U)
-        return result.x[:N_U]
+        dev = base - self._ref_template(z_ref, psi_ref)
+        hess = (su * self._q[:, None]).T @ su + self._r
+        grad = su.T @ (self._q * dev)
+        # Limits, at every predicted step: the vertical pair's room after roll, and each corner thruster.
+        # Each is relaxed to include where the effort is now (zero rates are always allowed): the ramp may
+        # make a limit unreachable at first (surge jumped), and the mixer scales an overflow back anyway.
+        room = 1.0 - min(1.0, abs(roll))
+        su_h, su_y, su_s = su[H::N_X], su[Y::N_X], su[S::N_X]
+        b_h, b_y, b_s = base[H::N_X], base[Y::N_X], base[S::N_X]
+        rows, lo, hi = [su_h], [-room - b_h], [room - b_h]
+        for e_s, e_y in ((-1, -1), (1, 1), (1, -1), (-1, 1)):   # hfl, hfr, hal, har
+            fixed = surge * COS_45 + e_s * sway * COS_45 + e_s * COS_45 * b_s + e_y * b_y
+            rows.append(e_s * COS_45 * su_s + e_y * su_y); lo.append(-1.0 - fixed); hi.append(1.0 - fixed)
+        rows.append(self._ramp_rows)                              # The ramp: each command moves at most rate_max/s
+        lo.append(np.full(len(self._ramp_rows), -self.rate_max)); hi.append(np.full(len(self._ramp_rows), self.rate_max))
+        a = np.vstack(rows)
+        lo, hi = np.minimum(np.concatenate(lo), 0.0), np.maximum(np.concatenate(hi), 0.0)
+        v, _ = solve_qp(hess, grad, np.vstack([a, -a]), np.concatenate([lo, -hi]))
+        return v[:N_U]
+
+    def _ref_template(self, z_ref: np.ndarray, psi_ref: np.ndarray) -> np.ndarray:
+        ref = np.zeros(self.n * N_X)
+        ref[Z::N_X], ref[PSI::N_X], ref[ONE::N_X] = z_ref, psi_ref, 1.0
+        return ref
 
     # --- The controller's interface (as SetpointController.update) ---
     def update(self, dt: float, depth: float, depth_rate: float, heading: float, pitch: float,
@@ -196,3 +194,72 @@ class MPCController:
         h_max = max(1.0, abs(c.hfl), abs(c.hfr), abs(c.hal), abs(c.har))   # Only if surge and sway alone overflow
         c.hfl /= h_max; c.hfr /= h_max; c.hal /= h_max; c.har /= h_max
         return c
+
+
+def expm(m: np.ndarray) -> np.ndarray:
+    """Matrix exponential by scaling and squaring a Taylor series (the model's matrices are small and tame)."""
+    norm = float(np.abs(m).sum(axis=1).max())
+    squarings = max(0, math.ceil(math.log2(norm / 0.5))) if norm > 0.5 else 0
+    a = m / 2 ** squarings
+    result, term = np.eye(len(m)), np.eye(len(m))
+    for i in range(1, 13):
+        term = term @ a / i
+        result = result + term
+    for _ in range(squarings):
+        result = result @ result
+    return result
+
+
+def solve_qp(g: np.ndarray, a: np.ndarray, c: np.ndarray, b: np.ndarray, max_iter: int = 200, tol: float = 1e-9):
+    """
+    Minimizes 1/2 x'Gx + a'x subject to Cx >= b (G positive definite), by Goldfarb and Idnani's dual active-set
+    method: start from the unconstrained minimum, add the most violated constraint, step until it holds (dropping
+    any active one whose multiplier would go negative), repeat. The bases are recomputed by QR at each change,
+    which at this size (21 unknowns) is cheaper in numpy than updating them. Returns (x, solved); unsolved
+    (infeasible, or out of iterations) returns the best x so far, which keeps every constraint added.
+    """
+    norms = np.linalg.norm(c, axis=1)
+    keep = norms > 1e-12
+    c, b = c[keep] / norms[keep, None], b[keep] / norms[keep]
+    l_inv = np.linalg.inv(np.linalg.cholesky(g))          # G = L L'
+    x = -(l_inv.T @ (l_inv @ a))
+    active: list = []
+    u = np.zeros(0)
+    n = len(a)
+    for _ in range(max_iter):
+        slack = c @ x - b
+        p = int(np.argmin(slack))
+        if slack[p] >= -tol:
+            return x, True
+        u_plus = np.append(u, 0.0)
+        while True:
+            q = len(active)
+            if q:
+                qm, rm = np.linalg.qr(l_inv @ c[active].T, mode="complete")
+                rm = rm[:q]
+                j = l_inv.T @ qm
+            else:
+                j = l_inv.T
+            d = j.T @ c[p]
+            z = j[:, q:] @ d[q:]                               # The primal step's direction
+            r = np.linalg.solve(rm, d[:q]) if q else np.zeros(0)   # How the active multipliers change
+            t1, k = math.inf, -1                               # Largest step before an active multiplier hits 0
+            for i in range(q):
+                if r[i] > tol and u_plus[i] / r[i] < t1:
+                    t1, k = u_plus[i] / r[i], i
+            zn = float(z @ c[p])
+            t2 = -(float(c[p] @ x) - b[p]) / zn if zn > 1e-14 else math.inf   # Step to make p hold
+            t = min(t1, t2)
+            if t == math.inf:
+                return x, False                                # Infeasible
+            u_plus[:q] -= t * r
+            u_plus[q] += t
+            if t2 == math.inf:                                 # Dual step only: drop k, try p again
+                active.pop(k); u_plus = np.delete(u_plus, k)
+                continue
+            x = x + t * z
+            if t2 <= t1:                                       # p holds: it joins the active set
+                active.append(p); u = u_plus
+                break
+            active.pop(k); u_plus = np.delete(u_plus, k)       # Partial step: drop k, keep stepping toward p
+    return x, False

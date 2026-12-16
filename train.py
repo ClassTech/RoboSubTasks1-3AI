@@ -78,9 +78,10 @@ def env_kwargs(task: str, args, scoring: bool = False) -> dict:
     return randomize
 
 
-def make_env(task: str, detector: str, seed: int, kwargs: dict):
+def make_env(task: str, detector: str, seed: int, kwargs: dict, action_change_penalty: float = 0.0):
     def _init():
         env = envs.make(task, detector, **kwargs)
+        env.action_change_penalty = action_change_penalty   # Training only: scoring never pays it
         env = Monitor(env, info_keywords=env.OUTCOMES + ("time_s", "energy") + env.EXTRA_INFO)
         env.reset(seed=seed)
         return env
@@ -253,6 +254,8 @@ def main():
     parser.add_argument("--log-std-init", type=float, default=0.0,
                         help="Starting exploration spread, as a log (0 = spread 1). The dance needs less: with a "
                              "spread of 1 on the turn (+-45 deg) the sub never held a stop still long enough to count")
+    parser.add_argument("--action-change-penalty", type=float, default=0.0,
+                        help="Reward cost per squared change of each action from one step to the next (smoother steering)")
     parser.add_argument("--center-line-weight", type=float, default=RewardConfig.center_line_weight,
                         help="Gate skill: reward weight for distance from the gate's center line")
     args = parser.parse_args()
@@ -265,7 +268,8 @@ def main():
                  target_kl=args.target_kl or None,
                  policy_kwargs=dict(net_arch=[128, 128], log_std_init=args.log_std_init))
     with open(os.path.join(run_dir, "config.json"), "w") as f:
-        json.dump({**vars(args), "ppo": hyper}, f, indent=2)
+        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW") if k in os.environ}
+        json.dump({**vars(args), "controller": controller, "ppo": hyper}, f, indent=2)
     torch.set_num_threads(args.threads)
 
     print("Scoring the scripted baseline on the evaluation starts...", flush=True)
@@ -274,7 +278,8 @@ def main():
     baseline = score(eval_env, make_controller("scripted"), args.eval_episodes)
     print(f"Scripted: success {100 * baseline['success_rate']:.0f}%, time {baseline[time_key(eval_env)]:.1f} s", flush=True)
 
-    venv = SubprocVecEnv([make_env(args.task, args.detector, args.seed * 1000 + i, kwargs) for i in range(args.envs)])
+    venv = SubprocVecEnv([make_env(args.task, args.detector, args.seed * 1000 + i, kwargs,
+                                  args.action_change_penalty) for i in range(args.envs)])
     # Learning rate falls linearly to 0 over the run, which steadies the late updates
     schedule = lambda progress_left: args.learning_rate * progress_left
     if args.resume:

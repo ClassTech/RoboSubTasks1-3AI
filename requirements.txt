@@ -8,5 +8,3 @@ opencv-python==4.10.0.84
 tensorboard==2.18.0
 protobuf==5.29.3       # protobuf 6+ is newer than tensorboard 2.18 was tested with
 setuptools==75.8.0     # tensorboard 2.18 still imports pkg_resources, removed in newer setuptools
-scipy==1.13.1          # MPC experiment only (mpc_controller.py); newer scipy pulls numpy 2, which breaks SB3 here
-osqp==1.1.3            # MPC experiment only; installed alone (unpinned), pip upgraded numpy to 2.x
