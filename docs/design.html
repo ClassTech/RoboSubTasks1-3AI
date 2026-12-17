@@ -86,7 +86,7 @@
   <div class="kicker">Design document</div>
   <h1>RoboSubTasks1-3AI</h1>
   <p class="dek">Learned skills, trained in simulation, for the first three RoboSub tasks: through one side of the divided gate, a victory dance, a three-set slalom on the same side, and the whole thing in reverse back to the start. What each piece does, and why it ended up that way.</p>
-  <div class="meta">Updated December 16, 2026 · Douglas Johnson · Lives in the repo at <code>docs/design.html</code>; the step-by-step log is in <code>PLAN.md</code> · Built on RoboSubQualAI, whose design document covers the qualification run</div>
+  <div class="meta">Updated December 17, 2026 · Douglas Johnson · Lives in the repo at <code>docs/design.html</code>; the step-by-step log is in <code>PLAN.md</code> · Built on RoboSubQualAI, whose design document covers the qualification run</div>
 </header>
 
 <nav class="toc" aria-label="Contents">
@@ -345,6 +345,7 @@
 <p>The MPC can plan toward where the rate-limited targets are going (preview), not just where they are now. In step tests that made turns faster (3.1 s). In the mission it was a disaster: 196/300, with 78 collisions. The skills set a new heading target every 0.1 s relative to the present heading, often flipping between full left and full right. With preview the MPC committed hard to each target as if it would stay put, the heading swung ±15° instead of ±5°, and the sub weaved into the poles. Without preview it tracks the present target, as the PID does, and the skills get the response they trained on.</p>
 <p>Fine-tuning the gate, slalom and turnaround on the MPC with preview on (<code>tools/mpc_round.sh</code>, about 14 hours for nine runs) recovered most of it, but not enough: 268–275/300 against 282 without preview on the same starts (seeds 10000+), and 267 on fresh starts, with no gain in time. Preview pays off only when the commands hold still long enough to plan toward, and these skills' commands don't.</p>
 <p>The fine-tunes also tried a cost on changing the action from one step to the next (<code>train.py --action-change-penalty</code>), to calm that flipping. It changed nothing. The policies' outputs sit past ±1 much of the time (surge half the time past 1.3), and with training's ±0.1 exploration every sample clips to the same command, so PPO sees no difference to learn from. Smoothing them would take a structural change (filtered actions, or outputs squashed to ±1) and longer training.</p>
+<p>What followed, ten attempts to stop the sub weaving on the MPC and what they taught, is written up separately: <a href="pid_to_mpc.html">From PID to MPC under learned skills</a>. In short, the weave is the skills' own steering, learned on the soft PID; the crisp MPC passes it through (pilot-induced oscillation), and neither rate limits, reward costs nor command filters removed it.</p>
 
 <h2 id="networks">The neural networks</h2>
 <p>Each skill has two small networks, an actor (the policy) and a critic (its estimate of the reward to come), each with two hidden layers of 128 tanh neurons. Only the actors would run on the sub.</p>
@@ -712,7 +713,7 @@
   <li>Measure the real sub's speed, which would calibrate the drag, and weigh it (the 7.5 kg is an estimate from the parts).</li>
   <li>The slalom: 15 of the 18 failures left at 7.5 kg, out and back.</li>
   <li>The dance's stalls on the PID: about one in ten counts a heading stop the judges didn't and carries on without them. On the MPC, 2–4 in 100.</li>
-  <li>Smoother skills: filter the actions in the environment, or squash the outputs to ±1, and train from there; then try the MPC's preview again.</li>
+  <li>Train the skills on the MPC from scratch, with the costs that keep outputs inside ±1 and charge weaving from the start; then try the MPC's preview again (see <a href="pid_to_mpc.html">From PID to MPC</a>).</li>
   <li>Export the actors to numpy for the Pi. The camera model ignores roll (the viewer turns the picture), which matters only if a skill ever uses the camera while rolled.</li>
 </ul>
 

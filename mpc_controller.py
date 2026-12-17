@@ -46,6 +46,16 @@ TERMINAL_SCALE = 5.0
 # 0.1 s, relative to the present heading, so planning toward it turned harder than the PID and they weaved into the
 # poles (learned mission 196/300 vs 282 on the PID; 280 with preview off). MPC_PREVIEW=1 turns it on.
 PREVIEW = os.environ.get("MPC_PREVIEW", "0") == "1"
+# Command prefilter (fly-by-wire "stick shaping"): the commanded heading passes through a first-order lag of this
+# time constant (s) before the MPC tracks it. The skills steer with a ~1 Hz weave that the soft PID never passed
+# on; the crisp MPC turned it into ~6 deg swings, and neither rate limits nor a reward cost trained it out
+# (2026-12). The filter smooths the pilot's commands only: the MPC still rejects disturbances crisply.
+# 0 = none. MPC_PREFILTER_S sets it.
+PREFILTER_S = float(os.environ.get("MPC_PREFILTER_S", "0"))
+# Stick gain: the commanded heading's offset from the present heading is scaled by this before tracking. The
+# PID turned the sub ~2.3 deg per unit of command over 0.3 s, the MPC 4.2: the same pilot got nearly twice the
+# loop gain. 1 = none. MPC_TURN_GAIN sets it.
+TURN_GAIN = float(os.environ.get("MPC_TURN_GAIN", "1"))
 MIN_DRAG_SPEED = 0.05   # Linearize drag no flatter than at this speed (m/s or rad/s): at rest it is zero
 Z, W, PSI, RATE, H, Y, S, ONE = range(8)   # State indices; ONE carries the constant terms
 N_X, N_U = 8, 3
@@ -56,7 +66,7 @@ class MPCController:
                  max_heading_target_rate: float = 30.0, config: SimulationConfig = None):
         self.gains = gains or ControllerGains()   # Kept so callers that set gains still work; not used
         self.max_depth_target_rate = max_depth_target_rate
-        self.max_heading_target_rate = max_heading_target_rate
+        self.max_heading_target_rate = float(os.environ.get("MPC_TURN_RATE", max_heading_target_rate))
         c = config or SimulationConfig()
         self.m, self.f, self.arm, self.i_z = c.subMass, c.thrusterMaxForce, c.thrusterArm, c.subInertia_Z
         self.drag_heave, self.drag_yaw = c.heaveDragCoeff, c.angularDragCoeff_Z
@@ -80,6 +90,7 @@ class MPCController:
     def reset(self):
         self.depth_target = None
         self.heading_target = None
+        self.commanded_heading = None   # The prefiltered command
         self.effort = np.zeros(3)     # h, y, s: what the thrusters are commanded now
         self.rates = np.zeros(3)      # The plan's present rates of change
         self.since_solve = math.inf
@@ -159,6 +170,14 @@ class MPCController:
         self.depth_target += float(np.clip(target_depth - self.depth_target, -step, step))
         if self.heading_target is None:
             self.heading_target = heading
+        if TURN_GAIN != 1.0:
+            target_heading = (heading + TURN_GAIN * angle_diff(target_heading, heading)) % 360
+        if PREFILTER_S > 0:
+            if self.commanded_heading is None:
+                self.commanded_heading = heading
+            k = 1.0 - math.exp(-dt / PREFILTER_S)
+            self.commanded_heading = (self.commanded_heading + k * angle_diff(target_heading, self.commanded_heading)) % 360
+            target_heading = self.commanded_heading
         turn_step = self.max_heading_target_rate * dt
         self.heading_target = (self.heading_target
                                + float(np.clip(angle_diff(target_heading, self.heading_target), -turn_step, turn_step))) % 360

@@ -20,6 +20,11 @@ Watch a checkpoint at any time, even while training runs:
 
 Usage: .venv/bin/python train.py --name gate_perfect --task gate --detector perfect --steps 3000000
 """
+import os
+# One BLAS thread per process, set before numpy loads (the env subprocesses inherit it). The MPC's matrices
+# are tiny, so OpenBLAS's extra threads only fought the other environments for cores: a simulated minute took
+# 5.3 s of wall time under training load, 3.4 s with one thread (2026-12).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse
 import copy
 import csv
@@ -78,10 +83,12 @@ def env_kwargs(task: str, args, scoring: bool = False) -> dict:
     return randomize
 
 
-def make_env(task: str, detector: str, seed: int, kwargs: dict, action_change_penalty: float = 0.0):
+def make_env(task: str, detector: str, seed: int, kwargs: dict, action_change_penalty: float = 0.0,
+             yaw_wag_penalty: float = 0.0):
     def _init():
         env = envs.make(task, detector, **kwargs)
-        env.action_change_penalty = action_change_penalty   # Training only: scoring never pays it
+        env.action_change_penalty = action_change_penalty   # Training only: scoring never pays these
+        env.yaw_wag_penalty = yaw_wag_penalty
         env = Monitor(env, info_keywords=env.OUTCOMES + ("time_s", "energy") + env.EXTRA_INFO)
         env.reset(seed=seed)
         return env
@@ -124,6 +131,42 @@ def score(env, controller, episodes: int) -> dict:
     result["mean_reward"] = statistics.mean(rewards)
     result.update({k: statistics.mean(v) for k, v in extra.items()})
     return result
+
+
+def bound_action_means(model, coef: float):
+    """Adds coef * sum(max(0, |mean| - 1)^2) per sample to the PPO loss: a cost on each action mean past the
+    +-1 the env clips to. Past it every sample clips to the same action, so the policy is indifferent and its
+    means drift out (surge past 1.3 half the time), where exploration does nothing and a smoothness penalty
+    gets no signal: the skills learned to chatter between the extremes. SB3 builds the loss inside train(),
+    so this rides on the entropy term, which enters it as ent_coef * -mean(entropy): each sample's entropy is
+    lowered by coef / ent_coef * its cost. (The logged entropy_loss includes it; bounds/mean_cost is the cost.)"""
+    policy, scale = model.policy, coef / model.ent_coef
+    policy.bound_stats = []
+
+    def evaluate_actions(obs, actions):
+        features = policy.extract_features(obs)
+        latent_pi, latent_vf = policy.mlp_extractor(features)
+        distribution = policy._get_action_dist_from_latent(latent_pi)
+        mean = distribution.distribution.mean
+        cost = (torch.relu(mean.abs() - 1.0) ** 2).sum(dim=1)
+        policy.bound_stats.append((cost.mean().item(), (mean.abs() > 1.0).float().mean().item()))
+        return policy.value_net(latent_vf), distribution.log_prob(actions), distribution.entropy() - scale * cost
+
+    assert policy.share_features_extractor and model.ent_coef > 0
+    policy.evaluate_actions = evaluate_actions
+
+
+class BoundLogger(BaseCallback):
+    """Logs the action-mean cost from the last PPO update (bound_action_means)."""
+    def _on_rollout_end(self):
+        stats = getattr(self.model.policy, "bound_stats", None)
+        if stats:
+            self.logger.record("bounds/mean_cost", statistics.mean(c for c, _ in stats))
+            self.logger.record("bounds/frac_past_1", statistics.mean(f for _, f in stats))
+            stats.clear()
+
+    def _on_step(self) -> bool:
+        return True
 
 
 class OutcomeLogger(BaseCallback):
@@ -256,6 +299,10 @@ def main():
                              "spread of 1 on the turn (+-45 deg) the sub never held a stop still long enough to count")
     parser.add_argument("--action-change-penalty", type=float, default=0.0,
                         help="Reward cost per squared change of each action from one step to the next (smoother steering)")
+    parser.add_argument("--yaw-wag-penalty", type=float, default=0.0,
+                        help="Reward cost per squared change in yaw rate (deg/s) per control step (sub_env.yaw_wag_penalty)")
+    parser.add_argument("--action-bound-penalty", type=float, default=0.0,
+                        help="PPO loss cost per squared amount each action mean is past +-1 (bound_action_means)")
     parser.add_argument("--center-line-weight", type=float, default=RewardConfig.center_line_weight,
                         help="Gate skill: reward weight for distance from the gate's center line")
     args = parser.parse_args()
@@ -268,7 +315,8 @@ def main():
                  target_kl=args.target_kl or None,
                  policy_kwargs=dict(net_arch=[128, 128], log_std_init=args.log_std_init))
     with open(os.path.join(run_dir, "config.json"), "w") as f:
-        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW") if k in os.environ}
+        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "SUB_SURGE_STEP", "SUB_TURN_STEP")
+                      if k in os.environ}
         json.dump({**vars(args), "controller": controller, "ppo": hyper}, f, indent=2)
     torch.set_num_threads(args.threads)
 
@@ -279,7 +327,7 @@ def main():
     print(f"Scripted: success {100 * baseline['success_rate']:.0f}%, time {baseline[time_key(eval_env)]:.1f} s", flush=True)
 
     venv = SubprocVecEnv([make_env(args.task, args.detector, args.seed * 1000 + i, kwargs,
-                                  args.action_change_penalty) for i in range(args.envs)])
+                                  args.action_change_penalty, args.yaw_wag_penalty) for i in range(args.envs)])
     # Learning rate falls linearly to 0 over the run, which steadies the late updates
     schedule = lambda progress_left: args.learning_rate * progress_left
     if args.resume:
@@ -296,7 +344,9 @@ def main():
         venv = VecNormalize(venv, norm_obs=True, norm_reward=True, clip_obs=10.0, gamma=hyper["gamma"])
         model = PPO("MlpPolicy", venv, seed=args.seed, device="cpu", verbose=0,
                     tensorboard_log=os.path.join(run_dir, "tb"), **{**hyper, "learning_rate": schedule})
-    callbacks = [OutcomeLogger(eval_env.OUTCOMES, time_key(eval_env), eval_env.EXTRA_INFO),
+    if args.action_bound_penalty:
+        bound_action_means(model, args.action_bound_penalty)
+    callbacks = [BoundLogger(), OutcomeLogger(eval_env.OUTCOMES, time_key(eval_env), eval_env.EXTRA_INFO),
                  ScoredTest(run_dir, eval_env, args.eval_every, args.eval_episodes, baseline)]
     print(f"Training {int(args.steps):,} steps with {args.envs} environments; logs in {run_dir}/tb", flush=True)
     model.learn(total_timesteps=int(args.steps), callback=callbacks, tb_log_name="ppo")

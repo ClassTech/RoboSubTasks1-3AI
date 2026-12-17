@@ -35,6 +35,7 @@ plus time_s and energy. Collisions always end an episode, and so does
 surfacing (as in a RoboSub run): coming back up to SURFACE_DEPTH_M after
 having been below SUBMERGED_DEPTH_M.
 """
+import math
 import os
 import random
 from typing import Callable, List, Optional
@@ -79,6 +80,15 @@ class SubTaskEnv(gym.Env):
     # Reward cost per squared change of the action from one step to the next (a training option: the skills
     # learned to flip turn and surge between full left/right, forward/back, about twice a second). 0 = none.
     action_change_penalty = 0.0
+    # Reward cost per squared change in yaw rate (deg/s) from one control step to the next (a training option).
+    # The skills, learned on the soft PID, steer by the target's camera bearing with a gain that sets the crisper
+    # MPC weaving about 6 deg each way: pilot-induced oscillation. A weave pays at every reversal; a steady turn,
+    # like the turnaround's, only where it starts and stops. 0 = none.
+    yaw_wag_penalty = 0.0
+    # Most each action may change per control step (turn, depth, surge, sway), or None for no limit. The policy's
+    # request is followed at this rate and the observation's last action is what was applied, so flipping between
+    # full commands can't make an in-between one. From SUB_SURGE_STEP / SUB_TURN_STEP (an experiment, 2026-12).
+    ACTION_STEP_ENV = ("SUB_TURN_STEP", None, "SUB_SURGE_STEP", None)
 
     def __init__(self, detector_mode: str = "perfect", control_period: float = 0.1,
                  max_seconds: float = 60.0, energy_penalty: float = 0.05, time_penalty: float = 0.01,
@@ -92,6 +102,8 @@ class SubTaskEnv(gym.Env):
         self.randomize = randomize
         self.dynamics = {}   # The factors drawn for this episode (empty when not randomizing)
         self.controller = make_controller()
+        steps = [float(os.environ[k]) if k and k in os.environ else np.inf for k in self.ACTION_STEP_ENV[:self.ACTION_DIM]]
+        self.action_steps = np.array(steps, dtype=np.float32) if np.isfinite(steps).any() else None
         self.on_physics_step = None   # Optional callback(env, thruster_commands) after each physics step, for viewers
         self.end_on_complete = True   # False keeps flying past success (done-detector data collection)
         self.core = SubSim(detector_mode=detector_mode, course=self.COURSE, log=None)
@@ -191,6 +203,8 @@ class SubTaskEnv(gym.Env):
     # --- Acting ---
     def step(self, action):
         a = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
+        if self.action_steps is not None:
+            a = self.last_action + np.clip(a - self.last_action, -self.action_steps, self.action_steps)
         self.target_heading = (self.readings.heading + HEADING_CHANGE_DEG * float(a[0])) % 360
         self.target_depth = DEPTH_MIN + (float(a[1]) + 1) / 2 * (DEPTH_MAX - DEPTH_MIN)
         if self.MIN_TARGET_DEPTH_M is not None:
@@ -205,8 +219,10 @@ class SubTaskEnv(gym.Env):
                                           r.imu.gyro_z, self.target_heading, self.target_depth, surge, sway)
         change_cost = self.action_change_penalty * float(np.sum((a - self.last_action) ** 2))
         self.last_action = a
+        rate_before = math.degrees(self.core.state.angular_velocity_z)
         obs, reward, terminated, truncated, info = self.step_with_driver(driver)
-        return obs, reward - change_cost, terminated, truncated, info
+        wag_cost = self.yaw_wag_penalty * (math.degrees(self.core.state.angular_velocity_z) - rate_before) ** 2
+        return obs, reward - change_cost - wag_cost, terminated, truncated, info
 
     def new_crossings(self) -> list:
         """Gate-plane crossings since the last call (for _physics_outcome)."""

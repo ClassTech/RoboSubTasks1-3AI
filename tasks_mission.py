@@ -232,8 +232,10 @@ class TasksMissionRunner:
         skill = self.plan[self.step_index][0]
         model, norm, detector = self.skills[skill]
         r, d, b = env.readings, env.detections, self._builder(skill)
+        # With an action rate limit the skills trained seeing the applied action, not their own request
+        last = env.last_action[:3] if env.action_steps is not None else np.clip(self.skill_action, -1.0, 1.0)
         obs = b.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y, r.imu.gyro_z, d, self._side(),
-                       np.clip(self.skill_action, -1.0, 1.0), env.control_period)
+                       last, env.control_period)
         self.last_obs = obs   # The current skill's observation (for viewing and debugging)
         if skill == "gate":
             self._choose_side(b, r.heading)

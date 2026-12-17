@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>From PID to MPC under learned skills</title>
+<meta name="claude:search" content="An experiment report on swapping a simulated underwater robot's PID controller for model-predictive control beneath reinforcement-learned skills. It reads like a short technical paper, with bar comparisons, tables and a feedback-loop diagram, covering what was tried, the results, and the lessons, including pilot-induced oscillation.">
+<style>
+  :root {
+    --bg: #fbfbf9; --surface: #ffffff; --ink: #1d2126; --ink-2: #4a525c; --ink-3: #6f7882;
+    --rule: #e2e4e7; --rule-strong: #c9cdd2; --accent: #0b6e8a; --accent-soft: #e3f1f5;
+    --code-bg: #f1f2f4; --warn: #9a5b00; --bar: #9fb4bd;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #15181c; --surface: #1c2025; --ink: #e6e8eb; --ink-2: #b4bac2; --ink-3: #8b939d;
+      --rule: #2c3238; --rule-strong: #3d444c; --accent: #5cc1dc; --accent-soft: #17323b;
+      --code-bg: #242a30; --warn: #e0a64a; --bar: #4f6670;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #15181c; --surface: #1c2025; --ink: #e6e8eb; --ink-2: #b4bac2; --ink-3: #8b939d;
+    --rule: #2c3238; --rule-strong: #3d444c; --accent: #5cc1dc; --accent-soft: #17323b;
+    --code-bg: #242a30; --warn: #e0a64a; --bar: #4f6670;
+  }
+  * { box-sizing: border-box; min-width: 0; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 var(--serif); overflow-x: clip; }
+  .page { max-width: 46rem; margin: 0 auto; padding: 3rem 16px 5rem; }
+  header { border-bottom: 1px solid var(--rule); padding-bottom: 1.5rem; margin-bottom: 2rem; }
+  .kicker { font: 600 0.85rem/1 var(--sans); color: var(--accent); }
+  h1 { font: 700 2.3rem/1.15 var(--serif); margin: 0.6rem 0 0.5rem; letter-spacing: -0.01em; }
+  .dek { font-size: 1.15rem; color: var(--ink-2); margin: 0 0 1rem; }
+  .meta { font: 0.85rem var(--sans); color: var(--ink-3); }
+  nav.toc { font: 0.9rem/1.5 var(--sans); background: var(--surface); border: 1px solid var(--rule);
+            border-radius: 8px; padding: 1rem 1.25rem; margin: 0 0 2.5rem; }
+  nav.toc strong { display: block; font-size: 0.85rem; color: var(--ink-3); margin-bottom: 0.4rem; }
+  nav.toc ol { margin: 0; padding-left: 1.3rem; columns: 2; column-gap: 2rem; }
+  nav.toc a { color: var(--ink); text-decoration: none; }
+  nav.toc a:hover { color: var(--accent); }
+  h2 { font: 700 1.55rem/1.25 var(--serif); margin: 3rem 0 0.75rem; padding-top: 1.25rem; border-top: 1px solid var(--rule); }
+  h3 { font: 650 1.02rem/1.3 var(--sans); margin: 2rem 0 0.5rem; }
+  p, ul, ol { margin: 0 0 1rem; }
+  li { margin-bottom: 0.35rem; }
+  a { color: var(--accent); }
+  code { font: 0.84em var(--mono); background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; overflow-wrap: anywhere; }
+  .lede { font-size: 1.12rem; }
+  .table-wrap { overflow-x: auto; margin: 0 0 1.25rem; }
+  table { width: 100%; border-collapse: collapse; font: 0.86rem/1.45 var(--sans); }
+  th { text-align: left; font-weight: 650; color: var(--ink-2); border-bottom: 1.5px solid var(--rule-strong); padding: 0.5rem 0.6rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: 0.5rem 0.6rem; vertical-align: top; }
+  td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  tr.hl td { background: var(--accent-soft); font-weight: 600; }
+  .callout { border-left: 3px solid var(--accent); background: var(--surface); padding: 0.8rem 1rem; margin: 0 0 1.25rem; border-radius: 0 6px 6px 0; font-size: 0.97rem; }
+  .callout p:last-child { margin-bottom: 0; }
+  figure { margin: 1.5rem 0; }
+  figure svg { width: 100%; height: auto; display: block; }
+  figcaption { font: 0.8rem/1.45 var(--sans); color: var(--ink-3); margin-top: 0.5rem; }
+  .bars { font: 0.84rem/1.3 var(--sans); background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 0.9rem 1rem 0.6rem; }
+  .bars .head, .bars .row { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1fr); gap: 0.9rem; align-items: center; }
+  .bars .head { color: var(--ink-3); font-weight: 600; padding-bottom: 0.4rem; border-bottom: 1px solid var(--rule); margin-bottom: 0.3rem; }
+  .bars .row { padding: 0.45rem 0; border-bottom: 1px solid var(--rule); }
+  .bars .row:last-child { border-bottom: 0; }
+  .bars .name small { display: block; color: var(--ink-3); }
+  .bars .cell { display: flex; align-items: center; gap: 0.45rem; }
+  .bars .track { flex: 1; height: 0.7rem; background: var(--code-bg); border-radius: 3px; overflow: hidden; }
+  .bars .fill { height: 100%; background: var(--bar); }
+  .bars .ref .fill { background: var(--accent); }
+  .bars .val { width: 3.6rem; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .lessons p strong { color: var(--accent); }
+  svg .box { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1.25; }
+  svg .box.main { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; }
+  svg .edge { fill: none; stroke: var(--ink-3); stroke-width: 1.4; }
+  svg .name { font: 600 13px var(--sans); fill: var(--ink); }
+  svg .sub { font: 11.5px var(--sans); fill: var(--ink-2); }
+  svg .note { font: italic 11.5px var(--sans); fill: var(--accent); }
+  svg .arrowhead { fill: var(--ink-3); }
+  footer { margin-top: 4rem; padding-top: 1rem; border-top: 1px solid var(--rule); font: 0.8rem var(--sans); color: var(--ink-3); }
+  @media (max-width: 600px) {
+    body { font-size: 16px; }
+    .page { padding-top: 2rem; }
+    h1 { font-size: 1.85rem; }
+    nav.toc ol { columns: 1; }
+    table { font-size: 13px; }
+    .bars .head { display: none; }
+    .bars .row { grid-template-columns: minmax(0, 1fr); gap: 0.3rem; }
+    .bars .cell::before { content: attr(data-l); width: 4.2rem; color: var(--ink-3); flex: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header>
+  <div class="kicker">Experiment report</div>
+  <h1>From PID to MPC under learned skills</h1>
+  <p class="dek">A better low-level controller made the learned mission look worse: the sub weaved. The weave turned out to be the learned pilots' own steering, which the old controller had been quietly hiding. Ten attempts later, none matches the PID, and the lesson is about learned policies more than about control.</p>
+  <div class="meta">December 17, 2026 · Douglas Johnson · Lives in the repo at <code>docs/pid_to_mpc.html</code>; the design document (<code>docs/design.html</code>) describes the system it changes</div>
+</header>
+
+<nav class="toc" aria-label="Contents">
+  <strong>Contents</strong>
+  <ol>
+    <li><a href="#summary">Summary</a></li>
+    <li><a href="#setup">The setup</a></li>
+    <li><a href="#mpc">The MPC</a></li>
+    <li><a href="#first">First results</a></li>
+    <li><a href="#sway">Diagnosing the sway</a></li>
+    <li><a href="#attempts">What we tried</a></li>
+    <li><a href="#pio">Pilot-induced oscillation</a></li>
+    <li><a href="#lessons">Lessons</a></li>
+    <li><a href="#engineering">Engineering notes</a></li>
+    <li><a href="#next">What's next</a></li>
+    <li><a href="#methods">Methods</a></li>
+  </ol>
+</nav>
+
+<h2 id="summary">Summary</h2>
+<p class="lede">Model-predictive control (MPC) beat the PID loops on every test of the controller alone: turns settled in 3.3 s instead of 4.65 s, holds wobbled at 3.6°/s instead of 11°/s, and the victory dance went from 77% to 96–98% complete. With the learned skills flying on top, the mission scored the same (282 vs 284 of 300). But in the camera, the heading weaved about 6° each way, where it had moved less than 1°.</p>
+<p>The weave isn't the MPC misbehaving; with steady commands it holds heading within 0.4°. It is the skills' steering. They were trained on the soft PID, which responded too slowly to pass their quick corrections through. The crisp MPC passes them through, and the pilot and the sub form a loop that swings, which aviation calls <em>pilot-induced oscillation</em>.</p>
+<p>Nothing short of retraining has fixed it. Rate limits broke the skills, reward costs made them slower without making them smoother, and command filters made the weave worse. The tests point to one conclusion: <strong>a learned policy is trained to the whole system below it, not just to the task, and changing the controller underneath changes what it learned</strong>. The next step is to train skills on the MPC from scratch.</p>
+
+<figure>
+  <div class="bars" role="table" aria-label="Mission success and heading weave by approach">
+    <div class="head" role="row"><span>Skills and controller</span><span>Missions completed, of 300</span><span>Heading weave, median swing</span></div>
+    <div class="row ref" role="row"><span class="name">PID, original skills<small>the baseline: 118 s median</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:94.7%"></span></span><span class="val">284</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:8.6%"></span></span><span class="val">0.9°</span></span></div>
+    <div class="row" role="row"><span class="name">MPC, original skills<small>118 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:94%"></span></span><span class="val">282</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:56.2%"></span></span><span class="val">5.9°</span></span></div>
+    <div class="row" role="row"><span class="name">MPC with preview<small>plans toward where targets are heading</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:83%"></span></span><span class="val">249</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:100%"></span></span><span class="val">10.5°</span></span></div>
+    <div class="row" role="row"><span class="name">Surge and turn rate-limited, fine-tuned<small>better of two seeds; 135 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:54%"></span></span><span class="val">162</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:47.6%"></span></span><span class="val">5.0°</span></span></div>
+    <div class="row" role="row"><span class="name">Action means held inside ±1, fine-tuned<small>better of two seeds; 129 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:90.3%"></span></span><span class="val">271</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:60%"></span></span><span class="val">6.3°</span></span></div>
+    <div class="row" role="row"><span class="name">Plus a reward cost on weaving, fine-tuned<small>better of two seeds; 159 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:79.3%"></span></span><span class="val">238</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:48.6%"></span></span><span class="val">5.1°</span></span></div>
+  </div>
+  <figcaption>Missions on 300 selection starts (seeds 10000–10299) without the dance; about ±4 is noise. Weave: the median heading change between reversals during the skills, over 20 missions (the preview row over 3). Shorter weave bars are better; nothing reached the PID's corner of high score and low weave.</figcaption>
+</figure>
+
+<h2 id="setup">The setup</h2>
+<p>The sub flies the RoboSub gate, slalom and turnaround with learned skills: small neural networks trained by reinforcement learning (PPO) in simulation. Each skill decides 10 times a second and outputs three numbers:</p>
+<ul>
+  <li><strong>Turn</strong>, −1 to +1: a new heading target, the present heading plus up to ±45°.</li>
+  <li><strong>Depth</strong>: an absolute depth target.</li>
+  <li><strong>Surge</strong>: forward or reverse thrust, passed straight to the thrusters.</li>
+</ul>
+<p>Below the skills, a low-level controller turns the targets into thruster commands. It moves the heading target toward the commanded one at no more than 30°/s, then drives the sub to follow. The six thrusters take 0.5 s to ramp to a new command. Until this experiment, that controller was a depth PID and a heading PD loop; every skill trained on it.</p>
+
+<figure>
+  <svg viewBox="0 0 720 230" role="img" aria-label="The control loop: camera and perception feed the learned skill, which sets a heading target; the target is slewed and tracked by the PID or MPC, which drives the thrusters and the sub, whose motion changes what the camera sees.">
+    <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+    <rect class="box main" x="20" y="30" width="150" height="62" rx="8"/>
+    <text class="name" x="95" y="56" text-anchor="middle">Learned skill</text>
+    <text class="sub" x="95" y="75" text-anchor="middle">the pilot, 10 Hz</text>
+    <rect class="box" x="210" y="30" width="150" height="62" rx="8"/>
+    <text class="name" x="285" y="56" text-anchor="middle">Heading target</text>
+    <text class="sub" x="285" y="75" text-anchor="middle">heading + 45°×turn, ≤30°/s</text>
+    <rect class="box main" x="400" y="30" width="130" height="62" rx="8"/>
+    <text class="name" x="465" y="56" text-anchor="middle">PID or MPC</text>
+    <text class="sub" x="465" y="75" text-anchor="middle">soft or crisp</text>
+    <rect class="box" x="570" y="30" width="130" height="62" rx="8"/>
+    <text class="name" x="635" y="56" text-anchor="middle">Thrusters, sub</text>
+    <text class="sub" x="635" y="75" text-anchor="middle">0.5 s ramp</text>
+    <rect class="box" x="300" y="150" width="200" height="56" rx="8"/>
+    <text class="name" x="400" y="173" text-anchor="middle">Camera and perception</text>
+    <text class="sub" x="400" y="191" text-anchor="middle">where the posts are, 30–150 ms late</text>
+    <path class="edge" d="M170,61 H206" marker-end="url(#ah)"/>
+    <path class="edge" d="M360,61 H396" marker-end="url(#ah)"/>
+    <path class="edge" d="M530,61 H566" marker-end="url(#ah)"/>
+    <path class="edge" d="M635,92 V178 H504" marker-end="url(#ah)"/>
+    <path class="edge" d="M300,178 H95 V96" marker-end="url(#ah)"/>
+    <text class="note" x="110" y="130">the outer loop: the pilot steers by what it sees</text>
+  </svg>
+  <figcaption>The pilot closes a loop through the controller, the sub and the camera. How strongly the sub answers each command is part of that loop, and the skills learned that strength from the PID.</figcaption>
+</figure>
+
+<h2 id="mpc">The MPC</h2>
+<p>The MPC (<code>mpc_controller.py</code>) replaces both loops behind the same interface (<code>SUB_CONTROLLER=mpc</code>; the PID stays the default). Twenty times a second it plans the next 1.5 s of thruster effort from a linear model of the sub (depth, heading, their rates, and the thrusters' present effort, because of the ramp), within the thrusters' limits, and follows the plan until the next solve.</p>
+<p>The sub carried a Raspberry Pi 5, and keeping the controller within its reach was a requirement. The first version used OSQP and scipy at 7.7 ms per solve, about 25 ms on a Pi 5 against a 50 ms period. The current one uses numpy alone: a small dual active-set solver (Goldfarb–Idnani) on 21 unknowns, matching OSQP to 10⁻¹³. It solves in 0.6–0.75 ms here, about 2 ms expected on the Pi 5.</p>
+
+<h2 id="first">First results: better control, same mission</h2>
+<div class="table-wrap"><table>
+  <thead><tr><th>Controller tests (40 subs with varied dynamics)</th><th class="num">PID</th><th class="num">MPC</th></tr></thead>
+  <tbody>
+    <tr><td>90° turn: settles in</td><td class="num">4.65 s</td><td class="num">3.3 s</td></tr>
+    <tr><td>20 s hold: peak yaw rate</td><td class="num">11.2°/s</td><td class="num">3.6°/s</td></tr>
+    <tr><td>20 s hold: depth error (RMS)</td><td class="num">1.2 cm</td><td class="num">0.4 cm</td></tr>
+    <tr><td>20 s hold: thruster energy</td><td class="num">2.46</td><td class="num">0.57</td></tr>
+    <tr><td>0.5 m depth step: settles in</td><td class="num">2.0 s</td><td class="num">2.4 s</td></tr>
+    <tr><td>Full surge: heading drift</td><td class="num">0.7°</td><td class="num">1.6°</td></tr>
+  </tbody>
+</table></div>
+<p>On the mission, with the same skills and no retraining, the scores were even: 282 vs 284 of 300 on the selection starts, 287 vs 282 on fresh ones. The victory dance, where a stop only counts while the sub turns slower than 5°/s, is where the MPC showed: 289–294 full dances in 300 missions against the PID's 230.</p>
+<p>Then the videos. Watching a mission, the camera swayed from side to side and the sub rocked back and forth as it moved.</p>
+
+<h2 id="sway">Diagnosing the sway</h2>
+<h3>It is yaw, and only yaw</h3>
+<p>Roll and pitch stay under 0.1° (95th percentile) on both controllers; in this sim no thruster even applies a pitch torque. The sway in the camera is the heading. To measure it, the heading's turning points are found and the change between each pair is a swing: on the PID, a median of 0.9° (90th percentile 7°); on the MPC, 5.9° (15°) about every half second.</p>
+<h3>The back-and-forth in surge is mostly deliberate</h3>
+<p>Traces of the forward speed showed the skills back up on purpose: the gate skill reverses for about 3 s at the start while it searches (15 times in 10 missions), the turnaround backs off about 2 s to see the lane, and the slalom brakes in short 0.9 s spells. The thruster ramp already smoothed the surge commands' flipping on both controllers; surge passes straight to the thrusters, so the MPC changes nothing there.</p>
+<h3>The skills flip their commands</h3>
+<p>The skills' outputs flip between extremes, often every step or two. During training each action is drawn from a narrow bell curve around the network's output and clipped to ±1; 42% of the outputs sat past ±1, where every sample clips to the same command. PPO can't learn anything there, so the outputs drift out and stay. That looked like the cause, and the first fixes went after it.</p>
+
+<h2 id="attempts">What we tried</h2>
+<div class="table-wrap"><table>
+  <thead><tr><th>Attempt</th><th>Idea</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td>Preview, then fine-tuned with it</td><td>Plan toward where the slewed targets are heading, not where they are</td><td>249/300 (weave ±15°); fine-tuned 268–275. Preview commits to targets that the next step reverses.</td></tr>
+    <tr><td>Cost on action changes</td><td>Charge each step's squared change in the commands</td><td>No effect at any level: with outputs past ±1, the cost never varies between samples.</td></tr>
+    <tr><td>Surge rate limit, no retraining</td><td>Let surge change at most 0.1 per step (the ramp allows 0.2)</td><td>247/300 (238 at 0.05). Commands 5–10× smoother; the speed's spread hardly changed.</td></tr>
+    <tr><td>Turn rate limit, no retraining</td><td>Same for turn</td><td>Yaw rate spread rose from 20 to 25°/s: a held command turns further than a flipping one.</td></tr>
+    <tr><td>Both limits, fine-tuned</td><td>Teach the skills to fly within the limits</td><td>83 and 162/300. Commands 7× smoother; weave unchanged at 5–6°. The gate skill fell from 92% to about 81%: it needs quick corrections near the posts.</td></tr>
+    <tr><td>Action means held inside ±1, fine-tuned</td><td>A loss cost on each output past ±1, so exploration means something</td><td>Outputs past ±1 fell from 41–61% to 5–12%. 251 and 271/300, 129–139 s. Commands about 25% smoother; weave unchanged.</td></tr>
+    <tr><td>Plus a cost on weaving, fine-tuned</td><td>Charge each squared change in yaw rate, so steady turns are free</td><td>231 and 238/300, 159–162 s. The weave and its cost didn't fall; the skills slowed down instead (the gate took 40% more steps).</td></tr>
+    <tr><td>Command prefilter on the MPC</td><td>Smooth the commanded heading (0.15–0.8 s) and track that crisply</td><td>Weave 6.6–8.1°: worse.</td></tr>
+    <tr><td>Lower turn gain on the MPC</td><td>Scale the commanded heading offset by 0.35–0.7</td><td>Weave 4.7–5.5°: hardly better.</td></tr>
+    <tr><td>Slower heading target on the MPC</td><td>Slew the target at 20, 15 or 10°/s instead of 30</td><td>Weave 4.1°, 3.1°, 2.4°; at 10°/s success starts to fall (14/20). The only knob that clearly helps.</td></tr>
+  </tbody>
+</table></div>
+<p>The last three were tried on the original skills, 20 missions each. The fine-tunes started from the 7.5 kg skills, or from the round before, and each took about 5.5 hours for two seeds of three skills plus their done detectors.</p>
+
+<h3>Three tests that settled what it isn't</h3>
+<ul>
+  <li><strong>Not an MPC instability.</strong> With constant commands, both controllers hold heading within 0.4°, sensor noise or not.</li>
+  <li><strong>Not command flipping.</strong> Commands made seven times smoother by the limits left the weave at 5–6°.</li>
+  <li><strong>Not detector noise.</strong> With perfect detection, the MPC still weaves 6.2°, the PID 0.9°.</li>
+</ul>
+
+<h2 id="pio">Pilot-induced oscillation</h2>
+<p>What is left is the loop in the diagram above. The skill steers by the posts' bearing in the camera. It sees an error, turns, and by its next look the sub is still turning; it overshoots and turns back. Any loop with delay does this when its gain is high enough, and the gain includes how strongly the sub answers the pilot. Pilots call it pilot-induced oscillation (PIO): typically a pilot used to a sluggish aircraft, in one that responds faster.</p>
+<p>A trace of 20 missions on each controller fits:</p>
+<ul>
+  <li>The turn command follows the target's bearing (correlation about 0.4) within 0.1 s: the pilot steers by what it sees.</li>
+  <li>Per unit of command, the heading moves 4.2° in 0.3 s on the MPC and 2.3° on the PID. In a direct test, half turn for 0.5 s, the MPC turned 9.8° and the PID 6.0°. The same pilot gets nearly twice the response.</li>
+  <li>The target's bearing jitters 2.6° in the camera on the MPC, 1.5° on the PID.</li>
+</ul>
+<p>Two of the attempts read like aviation's history of PIO. Adding lag inside the pilot's loop (the prefilter) made the oscillation worse; that is the classic result. And rate limiting, which caused the YF-22 and Gripen PIO accidents by adding lag just when the pilot needed response, cost the gate skill its quick corrections here.</p>
+<div class="callout">
+  <p><strong>What the PIO picture doesn't yet explain.</strong> Lowering the turn gain should have helped more than it did. The likely reason is that the skills' commands mostly saturate, so the heading target's 30°/s slew, not the command's size, sets how fast the sub swings; slowing the slew is the knob that worked. And the fine-tunes couldn't lower the skills' own steering gain, even when paid to. Steering the PID's way is built deeper into these networks than a few hours of fine-tuning reach.</p>
+</div>
+<p>The PID's softness is in how gently it accelerates and brakes yaw. A swing that would complete in half a second barely starts before the next correction reverses it. So the PID was a filter on the pilot, and the pilot was trained with that filter in place. The MPC, which accelerates and brakes as hard as the thrusters allow, took the filter away.</p>
+
+<h2 id="lessons">Lessons</h2>
+<div class="lessons">
+  <p><strong>A learned policy is fitted to the whole system below it.</strong> The skills learned the task and also the controller's response. Swap the controller and the policy is flying a different vehicle, whatever the step tests say. Better control by every standard measure gave a visibly worse flight.</p>
+  <p><strong>Reinforcement learning is literal.</strong> It optimizes exactly the reward it's given, and anything unpaid is free. Chattering commands cost nothing on the PID, so the skills chattered. Given a cost on weaving it couldn't avoid, it found the cheapest way out: fly slower.</p>
+  <p><strong>Clipping hides the action from PPO.</strong> When a policy's outputs sit past the clip, every exploration sample does the same thing, so nothing that depends on the action can be learned, including any cost on it. A cost on the outputs past ±1 brings them back where training can see them.</p>
+  <p><strong>Fine-tuning keeps habits.</strong> It adjusts what a policy does; it rarely changes how it does it. Every fine-tune here kept the weave.</p>
+  <p><strong>Old control lessons still hold with a learned pilot.</strong> Lag in the loop feeds oscillation, and rate limits are lag. The fixes that are cheap to try are exactly the ones aviation learned not to rely on.</p>
+  <p><strong>Check what the measurements measure.</strong> SB3's <code>predict()</code> clips its output, so the flown actions can't show outputs past ±1; only the training logs can. And a "best" checkpoint is chosen on task success alone, sometimes from before a new cost has taken effect: score the final models too.</p>
+</div>
+
+<h2 id="engineering">Engineering notes</h2>
+<ul>
+  <li><strong>One BLAS thread per process.</strong> numpy's OpenBLAS started several threads in every simulator process; with 40 of them on a 10-core machine the load reached 118. The MPC's matrices are far too small to gain from threads. With one thread a simulated minute took 3.4 s instead of 5.3 s, and a training round fell from 10–12 hours to 5.5. <code>train.py</code> now sets <code>OPENBLAS_NUM_THREADS=1</code>.</li>
+  <li><strong>The bound cost rides on the entropy term.</strong> Stable-Baselines3 builds PPO's loss inside <code>train()</code> with no hook. The policy's <code>evaluate_actions</code> is wrapped to lower each sample's entropy by (cost ÷ entropy coefficient), which adds exactly the cost to the loss (checked to 10⁻⁶).</li>
+  <li><strong>Everything new is off by default.</strong> <code>--action-bound-penalty</code>, <code>--yaw-wag-penalty</code>, <code>SUB_SURGE_STEP</code>/<code>SUB_TURN_STEP</code>, and <code>MPC_PREFILTER_S</code>, <code>MPC_TURN_GAIN</code>, <code>MPC_TURN_RATE</code>. The round scripts are <code>tools/smooth_round.sh</code>, <code>bound_round.sh</code> and <code>wag_round.sh</code>.</li>
+</ul>
+
+<h2 id="next">What's next</h2>
+<ol>
+  <li><strong>Train the skills on the MPC from scratch</strong>, with the bound cost and the weave cost from the first step, so the pilot learns its steering on the crisp sub. This is the real test of the lesson above. A day or two of machine time; the first attempt may need its settings adjusted.</li>
+  <li><strong>Score the 15°/s slew on 300 starts.</strong> On 20 missions it halved the weave at no loss; 300 would say whether that holds. A compromise with no retraining.</li>
+  <li><strong>Score with varied physics.</strong> All the mission scores here use the nominal sub. The MPC flies from a model, so it may suffer more than the PID when the real sub's mass, drag or thrust differ from the estimates.</li>
+  <li><strong>Then preview again.</strong> It failed because the commands reversed before the plan could pay off. Skills trained on the MPC may hold their commands long enough.</li>
+</ol>
+
+<h2 id="methods">Methods</h2>
+<ul>
+  <li><strong>Mission scores:</strong> 300 missions on the selection starts (seeds 10000–10299), without the dance, with the noisy detector and the nominal sub. Settings were chosen there and confirmed on fresh starts (20000+). About ±4 of 300 is noise.</li>
+  <li><strong>What varies between starts:</strong> the gate's and slalom's depths, the slalom sets' sideways shifts, the sub's start position and heading, the detector's noise (box jitter, misses, false positives, 30–150 ms latency) and the sensors' noise. The sub's own physics vary only in training.</li>
+  <li><strong>Weave and smoothness:</strong> 20 missions (seeds 10001–10020) per setting, measured only while a skill flies. Treat differences under about 1° as noise.</li>
+  <li><strong>Fine-tunes:</strong> PPO, learning rate 10⁻⁴, two seeds per setting, varied dynamics in training, best checkpoint on 100 test episodes every 100,000 steps, then a done detector per policy.</li>
+</ul>
+
+<footer>RoboSubTasks1-3AI · ClassTech · A report on the MPC experiment, December 2026. The design document remains the system's source of truth.</footer>
+</div>
+</body>
+</html>
