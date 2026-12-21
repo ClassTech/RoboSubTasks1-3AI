@@ -84,11 +84,12 @@ def env_kwargs(task: str, args, scoring: bool = False) -> dict:
 
 
 def make_env(task: str, detector: str, seed: int, kwargs: dict, action_change_penalty: float = 0.0,
-             yaw_wag_penalty: float = 0.0):
+             yaw_wag_penalty: float = 0.0, yaw_reversal_penalty: float = 0.0):
     def _init():
         env = envs.make(task, detector, **kwargs)
         env.action_change_penalty = action_change_penalty   # Training only: scoring never pays these
         env.yaw_wag_penalty = yaw_wag_penalty
+        env.yaw_reversal_penalty = yaw_reversal_penalty
         env = Monitor(env, info_keywords=env.OUTCOMES + ("time_s", "energy") + env.EXTRA_INFO)
         env.reset(seed=seed)
         return env
@@ -301,6 +302,9 @@ def main():
                         help="Reward cost per squared change of each action from one step to the next (smoother steering)")
     parser.add_argument("--yaw-wag-penalty", type=float, default=0.0,
                         help="Reward cost per squared change in yaw rate (deg/s) per control step (sub_env.yaw_wag_penalty)")
+    parser.add_argument("--yaw-reversal-penalty", type=float, default=0.0,
+                        help="Reward cost per squared peak yaw rate (deg/s) of a swing that reverses within 1 s "
+                             "(sub_env.ReversalCost): the weave, not the corrections")
     parser.add_argument("--action-bound-penalty", type=float, default=0.0,
                         help="PPO loss cost per squared amount each action mean is past +-1 (bound_action_means)")
     parser.add_argument("--center-line-weight", type=float, default=RewardConfig.center_line_weight,
@@ -315,7 +319,7 @@ def main():
                  target_kl=args.target_kl or None,
                  policy_kwargs=dict(net_arch=[128, 128], log_std_init=args.log_std_init))
     with open(os.path.join(run_dir, "config.json"), "w") as f:
-        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "SUB_SURGE_STEP", "SUB_TURN_STEP")
+        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "SUB_SURGE_STEP", "SUB_TURN_STEP", "TURN_MODE")
                       if k in os.environ}
         json.dump({**vars(args), "controller": controller, "ppo": hyper}, f, indent=2)
     torch.set_num_threads(args.threads)
@@ -327,7 +331,8 @@ def main():
     print(f"Scripted: success {100 * baseline['success_rate']:.0f}%, time {baseline[time_key(eval_env)]:.1f} s", flush=True)
 
     venv = SubprocVecEnv([make_env(args.task, args.detector, args.seed * 1000 + i, kwargs,
-                                  args.action_change_penalty, args.yaw_wag_penalty) for i in range(args.envs)])
+                                  args.action_change_penalty, args.yaw_wag_penalty,
+                                  args.yaw_reversal_penalty) for i in range(args.envs)])
     # Learning rate falls linearly to 0 over the run, which steadies the late updates
     schedule = lambda progress_left: args.learning_rate * progress_left
     if args.resume:

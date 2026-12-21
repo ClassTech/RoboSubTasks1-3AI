@@ -67,6 +67,8 @@ def _damping(sub, sensors: SensorSuite, gain: Optional[float] = None) -> Tuple[f
 def _yaw_to_pixel(sub, sensors: SensorSuite, target_x: float) -> float:
     w, _ = _image_size(sub)
     yaw = -((target_x - w / 2) / (w / 2)) * ALIGN_YAW_P - sensors.imu.gyro_z * sub.YAW_D_GAIN
+    # Via the controller: the heading that points at that column (70 deg horizontal view)
+    sub._intent_heading = (sensors.heading + math.degrees(math.atan((w / 2 - target_x) / (w / 2) * math.tan(math.radians(35.0))))) % 360
     return float(np.clip(yaw, -1.0, 1.0))
 
 
@@ -79,8 +81,7 @@ def _drive_to_pixel(sub, sensors: SensorSuite, target_x: float, surge: float, de
 
 def _hold_heading(sub, sensors: SensorSuite, heading: float, surge: float, depth: float) -> ThrusterCommands:
     _, sway = _damping(sub, sensors, sub.MANEUVER_DAMPING_GAIN)
-    yaw = float(np.clip(angle_diff(heading, sensors.heading) * sub.HOVER_YAW_P_GAIN
-                        - sensors.imu.gyro_z * sub.YAW_D_GAIN, -1.0, 1.0))
+    yaw = sub.yaw_to_heading(sensors, heading)
     return sub._mix_and_normalize_commands(surge, sway, yaw, sub.get_heave_command(sensors, depth))
 
 
@@ -241,8 +242,7 @@ class CourseGateTask(_CourseTask):
                 surge = 1.0 if self.state == GateState.APPROACHING else _damping(sub, sensors)[0]
                 _, side_damp = _damping(sub, sensors, sub.MANEUVER_DAMPING_GAIN)
                 sway = float(np.clip(-(err / (w / 2)) * ALIGN_SWAY_P + side_damp, -1.0, 1.0))
-                yaw = float(np.clip(angle_diff(self.clear_heading, sensors.heading) * sub.HOVER_YAW_P_GAIN
-                                    - sensors.imu.gyro_z * sub.YAW_D_GAIN, -1.0, 1.0))
+                yaw = sub.yaw_to_heading(sensors, self.clear_heading)
                 return TaskStatus.RUNNING, sub._mix_and_normalize_commands(surge, sway, yaw, heave)
             surge = 1.0 if self.state == GateState.APPROACHING else 0.0
             return TaskStatus.RUNNING, _hold_heading(sub, sensors, self.clear_heading, surge, self.target_depth)
@@ -393,8 +393,7 @@ class SlalomTask(_CourseTask):
                 return TaskStatus.RUNNING, hold()
             surge, side_damp = _damping(sub, sensors)
             sway = float(np.clip(-(err / (w / 2)) * ALIGN_SWAY_P + side_damp, -1.0, 1.0))
-            yaw = float(np.clip(angle_diff(self.axis, sensors.heading) * sub.HOVER_YAW_P_GAIN
-                                - sensors.imu.gyro_z * sub.YAW_D_GAIN, -1.0, 1.0))
+            yaw = sub.yaw_to_heading(sensors, self.axis)
             return TaskStatus.RUNNING, sub._mix_and_normalize_commands(
                 surge, sway, yaw, sub.get_heave_command(sensors, self.target_depth))
 
@@ -425,8 +424,7 @@ class SlalomTask(_CourseTask):
                 err = (lane[0]['center_x'] + lane[1]['center_x']) / 2 - w / 2
                 _, side_damp = _damping(sub, sensors, sub.MANEUVER_DAMPING_GAIN)
                 sway = float(np.clip(-(err / (w / 2)) * ALIGN_SWAY_P + side_damp, -1.0, 1.0))
-                yaw = float(np.clip(angle_diff(self.axis, sensors.heading) * sub.HOVER_YAW_P_GAIN
-                                    - sensors.imu.gyro_z * sub.YAW_D_GAIN, -1.0, 1.0))
+                yaw = sub.yaw_to_heading(sensors, self.axis)
                 return TaskStatus.RUNNING, sub._mix_and_normalize_commands(
                     self.APPROACH_SURGE, sway, yaw, sub.get_heave_command(sensors, self.target_depth))
             return TaskStatus.RUNNING, hold(self.APPROACH_SURGE)
@@ -463,6 +461,7 @@ class TimedHoverTask(_CourseTask):
         self.timer += dt
         surge, sway = _damping(sub, sensors)
         yaw = -sensors.imu.gyro_z * sub.YAW_D_GAIN
+        sub.hold_current_heading(sensors)
         cmd = sub._mix_and_normalize_commands(surge, sway, yaw, sub.get_heave_command(sensors, self.target_depth))
         return (TaskStatus.COMPLETED if self.timer >= self.duration else TaskStatus.RUNNING), cmd
 

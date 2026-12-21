@@ -51,7 +51,7 @@ import numpy as np
 
 from observation import (APPROACH_SCALE, BEARING_SCALE, DEPTH_RATE_SCALE, DEPTH_SCALE, MAX_UNSEEN,
                          OFFSET_SCALE, PITCH_SCALE, RANGE_CONFIDENCE, RANGE_SCALE, RATE_SCALE,
-                         _GateTrack, _Track, _wrap)
+                         BEARING_LATENCY, _GateTrack, _Track, _wrap)
 from perception import CameraModel, Estimate, bearing_deg
 from tasks_perception import TasksGeometry, find_gate, find_slalom_sets
 
@@ -194,7 +194,9 @@ class TasksObservationBuilder:
         if self.start_heading is None:
             self.start_heading = heading
         if detections is not None:
-            (self._update_gate if self.skill == "gate" else self._update_slalom)(detections, depth, pitch, heading, dt)
+            # The heading when the image was taken (BEARING_LATENCY): yaw rate is rad/s
+            seen_heading = heading - math.degrees(yaw_rate) * getattr(detections, "age_s", 0.0) if BEARING_LATENCY else heading
+            (self._update_gate if self.skill == "gate" else self._update_slalom)(detections, depth, pitch, seen_heading, dt)
         rel = math.radians(heading - self.start_heading)
         frame = [depth / DEPTH_SCALE, depth_rate / DEPTH_RATE_SCALE, math.sin(rel), math.cos(rel),
                  pitch / PITCH_SCALE, pitch_rate / RATE_SCALE, yaw_rate / RATE_SCALE, float(side)]

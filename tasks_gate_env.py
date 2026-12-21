@@ -174,7 +174,7 @@ class TasksGateEnv(SubTaskEnv):
     def _observe(self) -> np.ndarray:
         r = self.readings
         obs = self.builder.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y, r.imu.gyro_z,
-                                  self.detections, self.side, self.last_action, self.control_period)
+                                  self.detections, self.side, self.observed_action(self.last_action), self.control_period)
         return np.clip(obs, self.observation_space.low, self.observation_space.high)
 
     def scripted_mission(self) -> List:

@@ -97,8 +97,8 @@
 <header>
   <div class="kicker">Experiment report</div>
   <h1>From PID to MPC under learned skills</h1>
-  <p class="dek">A better low-level controller made the learned mission look worse: the sub weaved. The weave turned out to be the learned pilots' own steering, which the old controller had been quietly hiding. Ten attempts later, none matches the PID, and the lesson is about learned policies more than about control.</p>
-  <div class="meta">December 17, 2026 · Douglas Johnson · Lives in the repo at <code>docs/pid_to_mpc.html</code>; the design document (<code>docs/design.html</code>) describes the system it changes</div>
+  <p class="dek">A better low-level controller made the learned mission look worse: the sub weaved. The weave turned out to be the learned pilots' own steering, which the old controller had been quietly hiding. Penalties, filters and retraining didn't remove it. Changing what the pilots' turn command means did.</p>
+  <div class="meta">December 17, 2026, updated December 21 · Douglas Johnson · Lives in the repo at <code>docs/pid_to_mpc.html</code>; the design document (<code>docs/design.html</code>) describes the system it changes</div>
 </header>
 
 <nav class="toc" aria-label="Contents">
@@ -111,6 +111,8 @@
     <li><a href="#sway">Diagnosing the sway</a></li>
     <li><a href="#attempts">What we tried</a></li>
     <li><a href="#pio">Pilot-induced oscillation</a></li>
+    <li><a href="#scratch">Retraining from scratch</a></li>
+    <li><a href="#rate">The fix: rate command, heading hold</a></li>
     <li><a href="#lessons">Lessons</a></li>
     <li><a href="#engineering">Engineering notes</a></li>
     <li><a href="#next">What's next</a></li>
@@ -121,7 +123,8 @@
 <h2 id="summary">Summary</h2>
 <p class="lede">Model-predictive control (MPC) beat the PID loops on every test of the controller alone: turns settled in 3.3 s instead of 4.65 s, holds wobbled at 3.6°/s instead of 11°/s, and the victory dance went from 77% to 96–98% complete. With the learned skills flying on top, the mission scored the same (282 vs 284 of 300). But in the camera, the heading weaved about 6° each way, where it had moved less than 1°.</p>
 <p>The weave isn't the MPC misbehaving; with steady commands it holds heading within 0.4°. It is the skills' steering. They were trained on the soft PID, which responded too slowly to pass their quick corrections through. The crisp MPC passes them through, and the pilot and the sub form a loop that swings, which aviation calls <em>pilot-induced oscillation</em>.</p>
-<p>Nothing short of retraining has fixed it. Rate limits broke the skills, reward costs made them slower without making them smoother, and command filters made the weave worse. The tests point to one conclusion: <strong>a learned policy is trained to the whole system below it, not just to the task, and changing the controller underneath changes what it learned</strong>. The next step is to train skills on the MPC from scratch.</p>
+<p>Rate limits broke the skills, reward costs made them slower without making them smoother, and command filters made the weave worse. Training the skills from scratch on the MPC didn't remove it either, and neither did filtering the camera bearing or a perfect detector. <strong>A learned policy is fitted to the whole system below it</strong>, and part of that system was the turn command itself.</p>
+<p>Each step, the skills set a heading target relative to wherever the nose pointed at that moment, so the target moved with the sub and nothing below the pilot held a heading. Changing the turn command to work like a fly-by-wire stick fixed it: the command now moves a held heading target, and zero holds it. With no weave cost at all, skills trained from scratch this way swing a median of <strong>1.8°</strong> (PID 0.9°, MPC with the old skills 5.9°). They complete 263 of 300 missions against 284, and take about 25 s longer, mostly in a slalom that is careful around the poles.</p>
 
 <figure>
   <div class="bars" role="table" aria-label="Mission success and heading weave by approach">
@@ -132,14 +135,16 @@
     <div class="row" role="row"><span class="name">Surge and turn rate-limited, fine-tuned<small>better of two seeds; 135 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:54%"></span></span><span class="val">162</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:47.6%"></span></span><span class="val">5.0°</span></span></div>
     <div class="row" role="row"><span class="name">Action means held inside ±1, fine-tuned<small>better of two seeds; 129 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:90.3%"></span></span><span class="val">271</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:60%"></span></span><span class="val">6.3°</span></span></div>
     <div class="row" role="row"><span class="name">Plus a reward cost on weaving, fine-tuned<small>better of two seeds; 159 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:79.3%"></span></span><span class="val">238</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:48.6%"></span></span><span class="val">5.1°</span></span></div>
+    <div class="row" role="row"><span class="name">Retrained on the MPC, old turn command<small>gate and turnaround from scratch, best slalom; 121 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:91.3%"></span></span><span class="val">274</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:48.6%"></span></span><span class="val">5.1°</span></span></div>
+    <div class="row ref" role="row"><span class="name">From scratch, new turn command<small>rate command, heading hold; no weave cost; 143 s</small></span><span class="cell" data-l="Missions"><span class="track"><span class="fill" style="width:87.7%"></span></span><span class="val">263</span></span><span class="cell" data-l="Weave"><span class="track"><span class="fill" style="width:17.1%"></span></span><span class="val">1.8°</span></span></div>
   </div>
-  <figcaption>Missions on 300 selection starts (seeds 10000–10299) without the dance; about ±4 is noise. Weave: the median heading change between reversals during the skills, over 20 missions (the preview row over 3). Shorter weave bars are better; nothing reached the PID's corner of high score and low weave.</figcaption>
+  <figcaption>Missions on 300 selection starts (seeds 10000–10299) without the dance; about ±4 is noise. Weave: the median heading change between reversals during the skills, over 20 missions (the preview row over 3). Shorter weave bars are better. Only the new turn command came close to the PID's low weave, at a cost of 21 missions and 25 s; on fresh starts it scored 259.</figcaption>
 </figure>
 
 <h2 id="setup">The setup</h2>
 <p>The sub flies the RoboSub gate, slalom and turnaround with learned skills: small neural networks trained by reinforcement learning (PPO) in simulation. Each skill decides 10 times a second and outputs three numbers:</p>
 <ul>
-  <li><strong>Turn</strong>, −1 to +1: a new heading target, the present heading plus up to ±45°.</li>
+  <li><strong>Turn</strong>, −1 to +1: a new heading target, the present heading plus up to ±45°. (This is what changed in the end: <a href="#rate">the fix</a>.)</li>
   <li><strong>Depth</strong>: an absolute depth target.</li>
   <li><strong>Surge</strong>: forward or reverse thrust, passed straight to the thrusters.</li>
 </ul>
@@ -239,13 +244,50 @@
 </div>
 <p>The PID's softness is in how gently it accelerates and brakes yaw. A swing that would complete in half a second barely starts before the next correction reverses it. So the PID was a filter on the pilot, and the pilot was trained with that filter in place. The MPC, which accelerates and brakes as hard as the thrusters allow, took the filter away.</p>
 
+<h2 id="scratch">Retraining from scratch</h2>
+<p>If fine-tuning keeps habits, a pilot that learns to steer on the MPC from the first step shouldn't have the PID's. The gate went first, 4 million steps per seed, with the outputs held inside ±1 and a range of weave costs. From here on the weave is measured per leg, which separates the skills: <em>change</em> is the mean squared change of the yaw rate per 0.1 s step, in (°/s)², over 40 missions. On it the PID with the original skills scores gate 59, slalom 87, turnaround 17; the MPC with the same skills, gate 88, slalom 130.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Trained on the MPC, old turn command</th><th class="num">Missions /300</th><th class="num">Gate change</th></tr></thead>
+  <tbody>
+    <tr><td>Gate from scratch, no weave cost</td><td class="num">281</td><td class="num">92–95</td></tr>
+    <tr><td>Gate from scratch, weave costs 3×10⁻⁵ to 10⁻⁴</td><td class="num">248–290</td><td class="num">53–72</td></tr>
+    <tr><td>All three skills from scratch, gentle weave cost</td><td class="num">262</td><td class="num">63 (slalom 90)</td></tr>
+    <tr><td>Best mix: new gate and turnaround, earlier fine-tuned slalom</td><td class="num">274</td><td class="num">≈63 (slalom 136)</td></tr>
+  </tbody>
+</table></div>
+<p>A pilot trained on the MPC with no weave cost weaved as much as the old one did. The weave costs bought PID-like smoothness only by flying slowly: the slalom trained from scratch matched the PID's weave and took half again as long, and its success swung between 69% and 89% across checkpoints. A cost aimed only at reversals (a swing one way, then the other, within a second; steady turns free) left the slalom's weave unchanged.</p>
+<p>Three more tests looked for the cause outside the pilot:</p>
+<ul>
+  <li><strong>Filtering the camera bearing.</strong> A constant-velocity Kalman filter on each object's bearing, and compensating the detector's latency with the gyro, changed the weave by less than the noise, alone or together.</li>
+  <li><strong>A perfect detector.</strong> No noise, no latency: the best mix still weaved as much. So did the original skills (MPC 6.2°, PID 0.9°, as above).</li>
+  <li><strong>The scripted pilot on the MPC.</strong> The hand-written mission was ported to send its targets through the MPC. Its gate change fell from 22 (its own controllers) to 4, its slalom from 30 to 4, and it completed 276/300. A pilot can fly the MPC smoothly.</li>
+</ul>
+<p>The scripted pilot holds its heading on the gyro and uses the camera for sideways corrections, turning toward an object only once it has stopped to line up. The learned pilots issued a fresh turn command, relative to the present heading, ten times a second. That difference was the remaining suspect.</p>
+
+<h2 id="rate">The fix: rate command, heading hold</h2>
+<p>With the old turn command, the heading target was the present heading plus 45° × turn, recomputed every step. A turn of zero meant "stop wherever the nose is now", and the nose is usually moving. Coasting past where the pilot wanted, the sub dragged the target with it: a tenth of a second later, zero again meant the new, overshot heading. The MPC never held any heading longer than one step. The only thing closing the heading loop was the pilot, at 10 Hz, through a camera 30–150 ms late, and it could only correct an overshoot by commanding the other way. Exploration noise made it worse: a wobble of 0.1 in the command moved the target 4.5° at once.</p>
+<p>The new command (<code>TURN_MODE=rate</code>) works like a fly-by-wire stick in rate-command, attitude-hold mode. The heading target is kept between steps. The turn output moves it at up to 30°/s, at most 3° per step, and zero leaves it where it is. The target can lead the nose by no more than 45°, so the pilot can't order a turn the sub can't make, and the pilot sees that lead in place of its last turn output. An overshoot now comes back by itself: the MPC returns to the held target on the gyro, with no camera and no pilot in that loop.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Trained from scratch on the MPC, new turn command, no weave cost</th><th class="num">Missions /300</th><th class="num">Median time</th><th class="num">Change: gate · slalom · turnaround</th></tr></thead>
+  <tbody>
+    <tr><td>New gate (best of two seeds), old slalom and turnaround</td><td class="num">279</td><td class="num">125 s</td><td class="num">29 · 124 · 42</td></tr>
+    <tr><td>New gate, slalom and turnaround (slalom from scratch, 6M steps)</td><td class="num">241</td><td class="num">145 s</td><td class="num">27 · 56 · 27</td></tr>
+    <tr><td>Plus the slalom fine-tuned (best of two seeds)</td><td class="num">263</td><td class="num">143 s</td><td class="num">28 · 54 · 19</td></tr>
+    <tr class="ref"><td><em>PID, original skills</em></td><td class="num"><em>284</em></td><td class="num"><em>118 s</em></td><td class="num"><em>59 · 87 · 17</em></td></tr>
+  </tbody>
+</table></div>
+<p>The gate trained this way weaved a third as much as the same training with the old command (change 29 against 92–95), at the PID's level or below, with no cost on weaving. The slalom, the leg with the most turning, fell from 136–144 to 54. On the paper's own measure the new skills swing a median of 1.8° (90th percentile 6.9°), against the PID's 0.9° (6.6°) and the old skills' 5.9° on the MPC (15.2°). On 300 fresh starts they completed 259.</p>
+<p>What they give up is reliability in the slalom and some speed. The slalom from scratch reached about 74% on its own tests, against 83% for the scripted pilot and 89% for the best slalom with the old command, and fine-tuning past its best checkpoint didn't raise it. Most of its failures are collisions with the poles (24 of 37 failed missions), and the whole mission takes about 25 s longer. The original skills and the dance keep the old command: each skill records its turn mode with its policy, and the mission runner applies it per skill.</p>
+
 <h2 id="lessons">Lessons</h2>
 <div class="lessons">
   <p><strong>A learned policy is fitted to the whole system below it.</strong> The skills learned the task and also the controller's response. Swap the controller and the policy is flying a different vehicle, whatever the step tests say. Better control by every standard measure gave a visibly worse flight.</p>
+  <p><strong>The action's meaning is part of the loop.</strong> What finally removed the weave wasn't a cost, a filter or more training: it was what the turn output means. A command relative to the present state re-anchors every step, so nothing below the pilot holds anything. A command that moves a held target leaves holding to the fast inner loop. Design the action so that the easy output, zero, does the right thing.</p>
   <p><strong>Reinforcement learning is literal.</strong> It optimizes exactly the reward it's given, and anything unpaid is free. Chattering commands cost nothing on the PID, so the skills chattered. Given a cost on weaving it couldn't avoid, it found the cheapest way out: fly slower.</p>
   <p><strong>Clipping hides the action from PPO.</strong> When a policy's outputs sit past the clip, every exploration sample does the same thing, so nothing that depends on the action can be learned, including any cost on it. A cost on the outputs past ±1 brings them back where training can see them.</p>
-  <p><strong>Fine-tuning keeps habits.</strong> It adjusts what a policy does; it rarely changes how it does it. Every fine-tune here kept the weave.</p>
-  <p><strong>Old control lessons still hold with a learned pilot.</strong> Lag in the loop feeds oscillation, and rate limits are lag. The fixes that are cheap to try are exactly the ones aviation learned not to rely on.</p>
+  <p><strong>Fine-tuning keeps habits.</strong> It adjusts what a policy does; it rarely changes how it does it. Every fine-tune here kept the weave. Training from scratch didn't drop it either, because the habit came from the action, not from the PID.</p>
+  <p><strong>Rule out the inputs before tuning the learner.</strong> The perfect detector was run early and showed sensing wasn't the cause; the bearing filter was tried anyway and changed nothing. The scripted pilot flown on the MPC pointed straight at the answer, and it was cheap to run.</p>
+  <p><strong>Old control lessons still hold with a learned pilot.</strong> Lag in the loop feeds oscillation, and rate limits are lag. The fixes that are cheap to try are exactly the ones aviation learned not to rely on. The one aviation did settle on, rate command with attitude hold, worked here too.</p>
   <p><strong>Check what the measurements measure.</strong> SB3's <code>predict()</code> clips its output, so the flown actions can't show outputs past ±1; only the training logs can. And a "best" checkpoint is chosen on task success alone, sometimes from before a new cost has taken effect: score the final models too.</p>
 </div>
 
@@ -254,25 +296,28 @@
   <li><strong>One BLAS thread per process.</strong> numpy's OpenBLAS started several threads in every simulator process; with 40 of them on a 10-core machine the load reached 118. The MPC's matrices are far too small to gain from threads. With one thread a simulated minute took 3.4 s instead of 5.3 s, and a training round fell from 10–12 hours to 5.5. <code>train.py</code> now sets <code>OPENBLAS_NUM_THREADS=1</code>.</li>
   <li><strong>The bound cost rides on the entropy term.</strong> Stable-Baselines3 builds PPO's loss inside <code>train()</code> with no hook. The policy's <code>evaluate_actions</code> is wrapped to lower each sample's entropy by (cost ÷ entropy coefficient), which adds exactly the cost to the loss (checked to 10⁻⁶).</li>
   <li><strong>Everything new is off by default.</strong> <code>--action-bound-penalty</code>, <code>--yaw-wag-penalty</code>, <code>SUB_SURGE_STEP</code>/<code>SUB_TURN_STEP</code>, and <code>MPC_PREFILTER_S</code>, <code>MPC_TURN_GAIN</code>, <code>MPC_TURN_RATE</code>. The round scripts are <code>tools/smooth_round.sh</code>, <code>bound_round.sh</code> and <code>wag_round.sh</code>.</li>
+  <li><strong>The turn mode travels with the policy.</strong> <code>TURN_MODE=rate</code> at training time is saved in the run's <code>config.json</code>, and <code>TasksMissionRunner</code> sets each skill's mode as it hands over, clearing the held target. Old and new skills mix in one mission. The new skills are <code>tgate_scratch_s81</code>, <code>tslalom_rate_ft_s93</code> and <code>tturn_scratch_s62</code> (best models); the scripts are <code>tools/scratch_gate.sh</code>, <code>scratch_skills.sh</code> and <code>rate_slalom*.sh</code>.</li>
+  <li><strong>Also off by default.</strong> <code>--yaw-reversal-penalty</code>; the bearing filter and latency compensation (<code>BEARING_KALMAN_SIGMA</code>, <code>BEARING_LATENCY=1</code>); and the scripted mission through the low-level controller (<code>SCRIPTED_VIA_CONTROLLER=1</code>, where its tasks report heading and depth targets instead of thruster efforts).</li>
+  <li><strong>Long runs outlive the session.</strong> A 9-hour slalom run stopped halfway when the session running it ended. It resumed from its last checkpoint at the learning rate the schedule had reached, and later runs start in their own process session.</li>
 </ul>
 
 <h2 id="next">What's next</h2>
 <ol>
-  <li><strong>Train the skills on the MPC from scratch</strong>, with the bound cost and the weave cost from the first step, so the pilot learns its steering on the crisp sub. This is the real test of the lesson above. A day or two of machine time; the first attempt may need its settings adjusted.</li>
-  <li><strong>Score the 15°/s slew on 300 starts.</strong> On 20 missions it halved the weave at no loss; 300 would say whether that holds. A compromise with no retraining.</li>
+  <li><strong>The slalom's collisions.</strong> Most of the new skills' lost missions are slalom collisions. More training starts close to the poles, or a slalom trained with the new command from the start of its lead-ins, may close the gap to the old skills.</li>
   <li><strong>Score with varied physics.</strong> All the mission scores here use the nominal sub. The MPC flies from a model, so it may suffer more than the PID when the real sub's mass, drag or thrust differ from the estimates.</li>
-  <li><strong>Then preview again.</strong> It failed because the commands reversed before the plan could pay off. Skills trained on the MPC may hold their commands long enough.</li>
+  <li><strong>Then preview again.</strong> It failed because the commands reversed before the plan could pay off. Skills that move a held target change it smoothly, and a plan toward where it is going may now pay off.</li>
+  <li><strong>The dance with the new command.</strong> The dance already points at targets relative to its starting heading, which is close to holding; it flies well on the MPC as it is.</li>
 </ol>
 
 <h2 id="methods">Methods</h2>
 <ul>
   <li><strong>Mission scores:</strong> 300 missions on the selection starts (seeds 10000–10299), without the dance, with the noisy detector and the nominal sub. Settings were chosen there and confirmed on fresh starts (20000+). About ±4 of 300 is noise.</li>
   <li><strong>What varies between starts:</strong> the gate's and slalom's depths, the slalom sets' sideways shifts, the sub's start position and heading, the detector's noise (box jitter, misses, false positives, 30–150 ms latency) and the sensors' noise. The sub's own physics vary only in training.</li>
-  <li><strong>Weave and smoothness:</strong> 20 missions (seeds 10001–10020) per setting, measured only while a skill flies. Treat differences under about 1° as noise.</li>
-  <li><strong>Fine-tunes:</strong> PPO, learning rate 10⁻⁴, two seeds per setting, varied dynamics in training, best checkpoint on 100 test episodes every 100,000 steps, then a done detector per policy.</li>
+  <li><strong>Weave and smoothness:</strong> 20 missions (seeds 10001–10020) per setting, measured only while a skill flies. Treat differences under about 1° as noise. The per-leg <em>change</em> uses 40 missions (seeds 10001–10040).</li>
+  <li><strong>Training:</strong> from scratch, learning rate 3×10⁻⁴ (gate 4M steps, slalom 6M, turnaround 2M); fine-tunes, 10⁻⁴. The rate falls linearly to 0 over each run. PPO, two seeds per setting, varied dynamics in training, best checkpoint on 100 test episodes every 100,000 steps, then a done detector per policy.</li>
 </ul>
 
-<footer>RoboSubTasks1-3AI · ClassTech · A report on the MPC experiment, December 2026. The design document remains the system's source of truth.</footer>
+<footer>RoboSubTasks1-3AI · ClassTech · A report on the MPC experiment, December 2026, updated December 21. The design document remains the system's source of truth.</footer>
 </div>
 </body>
 </html>

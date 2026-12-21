@@ -30,6 +30,7 @@ the time since seen is at its maximum.
 Heading is relative to the heading at reset, not absolute, so the policy can't
 memorize which compass direction the gate is in.
 """
+import os
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -88,6 +89,21 @@ class CourseGeometry:
     marker_height_m: float = 2.69       # Floor to its top, 0.6 m above the surface
 
 
+# Bearing filter (2026-12, an experiment; both off by default). The learned skills steer by tracked bearings, and on
+# the crisp MPC their noise and lag drive a weave (pilot-induced oscillation).
+#   BEARING_LATENCY=1: pair each sighting with the heading when its image was taken (heading - yaw rate x age),
+#     not the heading now: turning at 20 deg/s with a 0.1 s old image is otherwise a 2 deg error, and a lagging one.
+#   BEARING_KALMAN_SIGMA=<deg>: a Kalman filter on each track's heading-compensated bearing (constant bearing rate
+#     plus random acceleration, BEARING_KALMAN_Q (deg/s^2)^2 per s), measurement noise SIGMA. The gyro takes care of
+#     the sub's own turning (bearings are kept as heading + bearing), so the filter only follows the slow drift from
+#     moving past the target, and smooths without delaying the response to a turn.
+BEARING_LATENCY = os.environ.get("BEARING_LATENCY") == "1"
+KALMAN_SIGMA = float(os.environ.get("BEARING_KALMAN_SIGMA", "0"))
+KALMAN_Q = float(os.environ.get("BEARING_KALMAN_Q", "50"))
+KALMAN_JUMP_DEG = 10.0    # A sighting this far from the prediction starts the track afresh (a new target)
+KALMAN_GAP_S = 0.5        # So does one after this long unseen
+
+
 def _wrap(deg: float) -> float:
     return (deg + 180) % 360 - 180
 
@@ -102,6 +118,10 @@ class _Track:
     unseen: float = MAX_UNSEEN
     confirm_frames: int = 1      # Sightings needed in a row before the track takes them
     streak: int = 0
+    rate: float = 0.0            # Kalman filter (BEARING_KALMAN_SIGMA): bearing rate, deg/s, and covariance
+    p00: float = 0.0
+    p01: float = 0.0
+    p11: float = 0.0
 
     def update(self, est: Optional[Estimate], heading: float, dt: float):
         self.streak = self.streak + 1 if est is not None else 0
@@ -109,12 +129,36 @@ class _Track:
             self.found = False
             self.unseen = min(MAX_UNSEEN, self.unseen + dt)
             return
+        z = heading + est.bearing_deg
+        if KALMAN_SIGMA > 0:
+            self._filter(z, dt)
+        else:
+            self.abs_bearing = z
         self.found = self.seen_ever = True
-        self.abs_bearing = heading + est.bearing_deg
         if est.range_m is not None:
             self.range_m = est.range_m
         self.confidence = RANGE_CONFIDENCE.get(est.method, 0.0)
         self.unseen = 0.0
+
+    def _filter(self, z: float, dt: float):
+        r = KALMAN_SIGMA ** 2
+        if (not self.seen_ever or self.unseen > KALMAN_GAP_S
+                or abs(_wrap(z - self.abs_bearing - self.rate * dt)) > KALMAN_JUMP_DEG):
+            self.abs_bearing, self.rate, self.p00, self.p01, self.p11 = z, 0.0, r, 0.0, 20.0 ** 2
+            return
+        # Predict
+        self.abs_bearing += self.rate * dt
+        q = KALMAN_Q
+        p00 = self.p00 + dt * (2 * self.p01 + dt * self.p11) + q * dt ** 3 / 3
+        p01 = self.p01 + dt * self.p11 + q * dt ** 2 / 2
+        p11 = self.p11 + q * dt
+        # Update
+        y = _wrap(z - self.abs_bearing)
+        s = p00 + r
+        k0, k1 = p00 / s, p01 / s
+        self.abs_bearing += k0 * y
+        self.rate += k1 * y
+        self.p00, self.p01, self.p11 = (1 - k0) * p00, (1 - k0) * p01, p11 - k1 * p01
 
     def bearing(self, heading: float) -> float:
         return _wrap(self.abs_bearing - heading)

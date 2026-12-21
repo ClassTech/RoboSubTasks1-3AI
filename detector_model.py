@@ -39,6 +39,7 @@ class Detections:
     green_blobs: List[Dict]
     white_blobs: List[Dict] = field(default_factory=list)
     black_blobs: List[Dict] = field(default_factory=list)
+    age_s: float = 0.0   # How old the image is (camera + processing latency); a real camera's timestamp gives it
 
 
 def make_box(min_x: float, min_y: float, max_x: float, max_y: float) -> Dict:
@@ -164,5 +165,7 @@ class DetectorModel:
         while len(self.history) > 1 and self.history[1][0] <= cutoff:
             self.history.popleft()
         if self.history[0][0] <= cutoff:
-            return self.history[0][1]
+            old = self.history[0][1]
+            old.age_s = self.time - self.history[0][0]
+            return old
         return Detections([], [])   # Nothing old enough yet (start of episode)

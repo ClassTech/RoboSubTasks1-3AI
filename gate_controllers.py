@@ -22,6 +22,8 @@ from contextlib import redirect_stdout
 
 import numpy as np
 
+from data_structures import ThrusterCommands
+
 from sub_env import DEPTH_MAX, DEPTH_MIN, SubTaskEnv
 
 
@@ -69,6 +71,10 @@ class ScriptedController:
                                   true_heading=s.heading, detections=detections)
             with redirect_stdout(io.StringIO()):
                 commands, _ = self.sub.update(dt, sensors)
+            if not isinstance(commands, ThrusterCommands):   # SetpointCommand: SCRIPTED_VIA_CONTROLLER=1
+                c = commands
+                return env.controller.update(dt, r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y,
+                                             r.imu.gyro_z, c.heading, c.depth, c.surge, c.sway)
             return commands
         return env.step_with_driver(driver)
 
@@ -122,7 +128,13 @@ def make_controller(name: str, seed: int = 0, action_dim: int = 3):
         from mission import MissionRunner
         return MissionRunner()
     if name == "tasks_mission":
+        import os
         from tasks_mission import TasksMissionRunner
-        return TasksMissionRunner()
+        # TASKS_GATE / TASKS_SLALOM / TASKS_TURNAROUND / TASKS_DANCE swap in other skill policies ("none" drops the dance)
+        paths = {f"{k}_path": os.environ[f"TASKS_{k.upper()}"] for k in ("gate", "slalom", "turnaround", "dance")
+                 if f"TASKS_{k.upper()}" in os.environ}
+        if paths.get("dance_path") == "none":
+            paths["dance_path"] = None
+        return TasksMissionRunner(**paths)
     model, normalizer = load_policy(name)
     return policy_controller(model, normalizer, name)

@@ -3,8 +3,9 @@
 Contains the "brain" of the sub: the Submarine class that manages the mission plan and AI logic.
 """
 import math
+import os
 import numpy as np
-from typing import Tuple, List, Optional
+from typing import NamedTuple, Tuple, List, Optional
 
 # --- Import Vision class ---
 from data_structures import ThrusterCommands, SensorSuite, Vision
@@ -14,8 +15,27 @@ from controller import ControllerGains, angle_diff, depth_effort, yaw_effort, mi
 from ai.tasks import TaskStatus # Corrected import
 from ai.tasks.task_base import Task
 
+class SetpointCommand(NamedTuple):
+    """What the scripted tasks ask for when they fly through the low-level controller (SCRIPTED_VIA_CONTROLLER=1):
+    surge and sway efforts passed straight on, and heading and depth targets for the PID or the MPC."""
+    surge: float
+    sway: float
+    heading: float
+    depth: float
+
+
+# Turning effort -> heading target offset for the few raw yaw efforts with no heading behind them (the gate's
+# search turn): 40 deg per unit, near the learned skills' 45 deg per unit of turn command
+RAW_YAW_TO_DEG = 40.0
+
+
 class Submarine:
     def __init__(self, mission_plan: List[Task]):
+        # Fly through the low-level controller (heading and depth targets) instead of mixing efforts directly: a
+        # comparison on the MPC (2026-12). Off by default: the scripted tasks were written and tuned on efforts.
+        self.via_controller = os.environ.get("SCRIPTED_VIA_CONTROLLER") == "1"
+        self._intent_heading: Optional[float] = None
+        self._intent_depth: Optional[float] = None
         # === PID and Control Gains ===
         
         # --- Horizontal (XY) Gains ---
@@ -157,7 +177,18 @@ class Submarine:
     def get_heave_command(self, sensors: SensorSuite, target_depth: float) -> float:
         """Heave (vertical) command from the depth PID. Pitch isn't controlled: the vertical
         thrusters are on the sides, and the sub is passively stable in pitch."""
+        self._intent_depth = target_depth
         return depth_effort(self.gains(), sensors.depth, sensors.depth_rate, self.integral_z_err, target_depth)
+
+    def yaw_to_heading(self, sensors: SensorSuite, heading: float) -> float:
+        """Yaw effort (PD) that turns to and holds a heading; also the heading target when flying via the controller."""
+        self._intent_heading = heading
+        return float(np.clip(angle_diff(heading, sensors.heading) * self.HOVER_YAW_P_GAIN
+                             - sensors.imu.gyro_z * self.YAW_D_GAIN, -1.0, 1.0))
+
+    def hold_current_heading(self, sensors: SensorSuite):
+        """When flying via the controller, a yaw effort that only brakes the turn means: hold the heading we're at."""
+        self._intent_heading = sensors.heading
 
     def gains(self) -> ControllerGains:
         """This sub's gains in the shared controller's form."""
@@ -174,6 +205,7 @@ class Submarine:
         surge, sway = wdx*c+wdy*s, -wdx*s+wdy*c
         
         yaw = -sensors.imu.gyro_z * self.YAW_D_GAIN 
+        self.hold_current_heading(sensors)
         
         # Hold current depth
         heave = self.get_heave_command(sensors, sensors.depth)
@@ -190,6 +222,7 @@ class Submarine:
         surge, sway = wdx * cos_h + wdy * sin_h, -wdx * sin_h + wdy * cos_h
         
         heave = self.get_heave_command(sensors, target_depth)
+        self.hold_current_heading(sensors)
         
         return self._mix_and_normalize_commands(surge, sway, 0.0, heave)
 
@@ -203,6 +236,7 @@ class Submarine:
         target_depth = target_depth if target_depth is not None else self.target_depth
 
         yaw = yaw_effort(self.gains(), sensors.heading, sensors.imu.gyro_z, heading)
+        self._intent_heading = heading
         
         # Open-loop sway: the real sub can't measure sway velocity to damp it.
         sway = np.clip(sway_power, -1.0, 1.0)
@@ -232,6 +266,7 @@ class Submarine:
         yaw_p = yaw_err * yaw_p_gain
         yaw_d = -sensors.imu.gyro_z * self.YAW_D_GAIN
         yaw_cmd = np.clip(yaw_p + yaw_d, -1.0, 1.0)
+        self._intent_heading = self.target_heading
         
         # --- Vertical Z/Pitch Control (PID for Z, PD for Pitch) ---
         heave = self.get_heave_command(sensors, tz)
@@ -239,5 +274,13 @@ class Submarine:
         return self._mix_and_normalize_commands(surge, sway, yaw_cmd, heave)
 
     def _mix_and_normalize_commands(self, surge, sway, yaw, heave) -> ThrusterCommands:
-        """Mixes 4-axis commands into 6 thruster commands (shared controller.mix)."""
-        return mix(surge, sway, yaw, heave)
+        """Mixes 4-axis commands into 6 thruster commands (shared controller.mix), or, flying via the controller,
+        returns the heading and depth targets the helpers set on the way here (with surge and sway)."""
+        if not self.via_controller:
+            return mix(surge, sway, yaw, heave)
+        s = self._latest_sensors
+        heading = self._intent_heading if self._intent_heading is not None else \
+            (s.heading + float(np.clip(yaw, -1.0, 1.0)) * RAW_YAW_TO_DEG) % 360
+        depth = self._intent_depth if self._intent_depth is not None else (0.0 if heave < -0.5 else s.depth)
+        self._intent_heading = self._intent_depth = None
+        return SetpointCommand(float(np.clip(surge, -1, 1)), float(np.clip(sway, -1, 1)), heading, depth)

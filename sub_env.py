@@ -60,11 +60,41 @@ def make_controller():
     return SetpointController()
 
 HEADING_CHANGE_DEG = 45.0
+# Turn modes. "relative" (default): target = heading now + 45 deg x turn. "rate" (TURN_MODE=rate, 2026-12): rate command,
+# attitude hold, as fly-by-wire aircraft use against pilot-induced oscillation: the turn action moves a held heading
+# target at up to TURN_RATE_DEG_S, zero holds it, and it leads the heading by at most HEADING_CHANGE_DEG. The policy
+# sees the target's lead (/45) where it saw its last turn action. On the crisp MPC, relative commands reissued every
+# 0.1 s set up a weave even with a perfect detector; a held target is how the scripted tasks steer, and they don't.
+TURN_RATE_DEG_S = 30.0
 SUBMERGED_DEPTH_M = 0.3     # Below this, the sub counts as having dived (episodes can start near the surface)
 SURFACE_DEPTH_M = 0.05      # Back up to here after diving = surfaced, which ends the run
 DEPTH_MIN, DEPTH_MAX = 0.3, 1.9
 
 Driver = Callable[[SensorReadings, object, float], ThrusterCommands]
+
+
+class ReversalCost:
+    """Finds the weave in a yaw-rate trace, one control step at a time. A swing is a run of yaw rate on one side of
+    zero (past a small band, so noise near zero doesn't count). When the rate crosses to the other side and the swing
+    that just ended lasted at most `window_steps`, update() returns that swing's squared peak rate; otherwise 0.
+    Pilot-induced oscillation reverses about twice a second and pays at every reversal. A correction that turns
+    and then settles never crosses to the other side, and a long turn followed by a turn back (the slalom's jogs
+    between sets) ends a swing longer than the window, so neither pays (2026-12)."""
+
+    def __init__(self, band_deg_s: float = 2.0, window_steps: int = 10):
+        self.band, self.window = band_deg_s, window_steps
+        self.side, self.steps, self.peak = 0, 0, 0.0
+
+    def update(self, rate_deg_s: float) -> float:
+        self.steps += 1
+        side = 0 if abs(rate_deg_s) < self.band else (1 if rate_deg_s > 0 else -1)
+        if side != 0 and side != self.side:
+            cost = self.peak ** 2 if self.side != 0 and self.steps <= self.window else 0.0
+            self.side, self.steps, self.peak = side, 0, abs(rate_deg_s)
+            return cost
+        if side == self.side:
+            self.peak = max(self.peak, abs(rate_deg_s))
+        return 0.0
 
 
 class SubTaskEnv(gym.Env):
@@ -85,6 +115,9 @@ class SubTaskEnv(gym.Env):
     # MPC weaving about 6 deg each way: pilot-induced oscillation. A weave pays at every reversal; a steady turn,
     # like the turnaround's, only where it starts and stops. 0 = none.
     yaw_wag_penalty = 0.0
+    # Reward cost per squared peak yaw rate (deg/s) of a swing that reverses within a second (ReversalCost): charges
+    # the weave itself and leaves free the quick corrections the slalom needs (turn, then settle). 0 = none.
+    yaw_reversal_penalty = 0.0
     # Most each action may change per control step (turn, depth, surge, sway), or None for no limit. The policy's
     # request is followed at this rate and the observation's last action is what was applied, so flipping between
     # full commands can't make an in-between one. From SUB_SURGE_STEP / SUB_TURN_STEP (an experiment, 2026-12).
@@ -102,6 +135,8 @@ class SubTaskEnv(gym.Env):
         self.randomize = randomize
         self.dynamics = {}   # The factors drawn for this episode (empty when not randomizing)
         self.controller = make_controller()
+        self.turn_rate_mode = os.environ.get("TURN_MODE") == "rate"
+        self.heading_cmd: Optional[float] = None   # The held heading target (rate mode)
         steps = [float(os.environ[k]) if k and k in os.environ else np.inf for k in self.ACTION_STEP_ENV[:self.ACTION_DIM]]
         self.action_steps = np.array(steps, dtype=np.float32) if np.isfinite(steps).any() else None
         self.on_physics_step = None   # Optional callback(env, thruster_commands) after each physics step, for viewers
@@ -165,6 +200,8 @@ class SubTaskEnv(gym.Env):
         self._on_reset()
         self.potential = self._potential()
         self.last_action = np.zeros(self.ACTION_DIM, dtype=np.float32)
+        self.heading_cmd = None
+        self.reversals = ReversalCost()
         return self._observe(), {}
 
     def apply_recorded_start(self, rec: dict):
@@ -205,7 +242,7 @@ class SubTaskEnv(gym.Env):
         a = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
         if self.action_steps is not None:
             a = self.last_action + np.clip(a - self.last_action, -self.action_steps, self.action_steps)
-        self.target_heading = (self.readings.heading + HEADING_CHANGE_DEG * float(a[0])) % 360
+        self.target_heading = self._turn_target(float(a[0]))
         self.target_depth = DEPTH_MIN + (float(a[1]) + 1) / 2 * (DEPTH_MAX - DEPTH_MIN)
         if self.MIN_TARGET_DEPTH_M is not None:
             self.target_depth = max(self.target_depth, self.MIN_TARGET_DEPTH_M)
@@ -221,8 +258,29 @@ class SubTaskEnv(gym.Env):
         self.last_action = a
         rate_before = math.degrees(self.core.state.angular_velocity_z)
         obs, reward, terminated, truncated, info = self.step_with_driver(driver)
-        wag_cost = self.yaw_wag_penalty * (math.degrees(self.core.state.angular_velocity_z) - rate_before) ** 2
-        return obs, reward - change_cost - wag_cost, terminated, truncated, info
+        rate = math.degrees(self.core.state.angular_velocity_z)
+        wag_cost = self.yaw_wag_penalty * (rate - rate_before) ** 2
+        reversal_cost = self.yaw_reversal_penalty * self.reversals.update(rate)
+        return obs, reward - change_cost - wag_cost - reversal_cost, terminated, truncated, info
+
+    def _turn_target(self, turn: float) -> float:
+        heading = self.readings.heading
+        if not self.turn_rate_mode:
+            self.heading_cmd = None
+            return (heading + HEADING_CHANGE_DEG * turn) % 360
+        cmd = heading if self.heading_cmd is None else self.heading_cmd
+        cmd += TURN_RATE_DEG_S * self.control_period * turn
+        lead = float(np.clip((cmd - heading + 180) % 360 - 180, -HEADING_CHANGE_DEG, HEADING_CHANGE_DEG))
+        self.heading_cmd = (heading + lead) % 360
+        return self.heading_cmd
+
+    def observed_action(self, action) -> np.ndarray:
+        """The last action as the observation shows it: in rate mode the turn slot holds the target's lead (/45)."""
+        a = np.array(action, dtype=np.float32)
+        if self.turn_rate_mode:
+            a[0] = 0.0 if self.heading_cmd is None else \
+                ((self.heading_cmd - self.readings.heading + 180) % 360 - 180) / HEADING_CHANGE_DEG
+        return a
 
     def new_crossings(self) -> list:
         """Gate-plane crossings since the last call (for _physics_outcome)."""

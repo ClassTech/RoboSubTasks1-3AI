@@ -22,6 +22,7 @@ TasksMissionRunner (below) is the learned mission: the gate, dance, slalom and
 turnaround skills in a plain sequence, each until its done detector fires.
 Score it with tools/eval_gate.py tasks_mission --task tasks_mission.
 """
+import os
 import random
 from collections import deque
 from typing import List, Optional
@@ -120,6 +121,16 @@ DEPTH_LIMITS = {"gate": (1.25, 1.65), "slalom": (1.0, 1.45), "turnaround": (1.0,
 HOLD_DEPTH_M = 1.3
 
 
+def _turn_mode(policy_path: str) -> str:
+    """The TURN_MODE a policy trained with (its run's config.json), 'relative' if none was recorded."""
+    import json
+    cfg = os.path.join(os.path.dirname(policy_path), "config.json")
+    if not os.path.exists(cfg):
+        return "relative"
+    with open(cfg) as f:
+        return json.load(f).get("controller", {}).get("TURN_MODE", "relative")
+
+
 class TasksMissionRunner:
     """
     The learned tasks 1-3 mission. The runner says what to do, never how: a plain
@@ -151,10 +162,11 @@ class TasksMissionRunner:
         """dance_path None leaves the dance out."""
         from done_detector import DoneDetector, detector_path
         from gate_controllers import load_policy
-        self.skills = {}
+        self.skills, self.rate_mode = {}, {}
         for skill, path in (("gate", gate_path), ("slalom", slalom_path), ("turnaround", turnaround_path)):
             model, norm = load_policy(path)
             self.skills[skill] = (model, norm, DoneDetector(detector_path(path)))
+            self.rate_mode[skill] = _turn_mode(path) == "rate"   # How the skill trained to turn (sub_env TURN_MODE)
         self.plan = PLAN if dance_path else [step for step in PLAN if step[0] != "dance"]
         self.dance_policy = load_policy(dance_path) if dance_path else None
         self.last_action = None
@@ -207,6 +219,7 @@ class TasksMissionRunner:
             env.controller.gains = self.normal_gains
         self.step_index += 1
         self.switch_times.append(env.time)
+        env.heading_cmd = None   # A rate-mode skill starts holding the heading it's handed
         self.skill_action = np.zeros(3, dtype=np.float32)
         if self.step_index >= len(self.plan):
             self.hold_heading = env.readings.heading
@@ -234,6 +247,8 @@ class TasksMissionRunner:
         r, d, b = env.readings, env.detections, self._builder(skill)
         # With an action rate limit the skills trained seeing the applied action, not their own request
         last = env.last_action[:3] if env.action_steps is not None else np.clip(self.skill_action, -1.0, 1.0)
+        env.turn_rate_mode = self.rate_mode[skill]
+        last = env.observed_action(last)
         obs = b.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y, r.imu.gyro_z, d, self._side(),
                        last, env.control_period)
         self.last_obs = obs   # The current skill's observation (for viewing and debugging)
@@ -286,6 +301,7 @@ class TasksMissionRunner:
         return back or env.time - self.settle_start >= SETTLE_GIVE_UP_S
 
     def step(self, env, obs):
+        env.turn_rate_mode = False   # Holds and the dance turn relative to the heading; _act sets a skill's own mode
         if self._skill() == "dance":
             if self.settle_start is None:
                 if not self._dance_done(env):
@@ -310,6 +326,7 @@ class TasksMissionRunner:
             action = np.append(np.clip(self.skill_action, -1.0, 1.0), 0.0)   # No sway
             action[1] = float(np.clip(action[1], self._depth_action(lo), self._depth_action(hi)))
         else:
+            env.turn_rate_mode = False
             action = self._hold_action(env, self.hold_heading)
         self.last_action = action
         return env.step(action)

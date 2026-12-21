@@ -180,24 +180,33 @@ header p .repo { font: 600 0.95rem/1 var(--mono); }
         <p class="stat">This run (seed 10002): <b>success, 196 s, 16 of 16 stops</b><br>300 test starts: <b>278–284</b>, typically ~192 s; <b>96–98%</b> scored all 16 stops (PID: 77%)</p>
       </div>
     </article>
-    <p class="note">An MPC can also plan toward where the targets are heading. That made the sub weave into the poles, because the skills change their targets ten times a second. Fine-tuning the skills on it didn't make up the difference, so that option is off.</p>
+    <p>In the camera, though, the view swung from side to side. The skills had learned to steer on the soft PID loops, and the MPC passed their quick corrections straight through: a pilot-induced oscillation. The fix was to change what the turn output means. It used to set a heading relative to wherever the nose pointed at that moment, ten times a second. Now it moves a held heading target, like a fly-by-wire stick, and zero holds the heading. The skills were then trained again from scratch on the MPC.</p>
+    <article class="run">
+      <video src="learned_rate.mp4" poster="learned_rate.jpg" controls muted playsinline preload="metadata"></video>
+      <div class="text">
+        <h3>New skills, trained on the MPC</h3>
+        <p>The camera holds steady: the median heading swing is 1.8°, against 5.9° for the old skills on the MPC and 0.9° on the PID. The new slalom is more careful around the poles, so the mission is slower and sometimes clips one.</p>
+        <p class="stat">This run (seed 10001): <b>success, 137 s</b><br>300 test starts: <b>259–263</b>, typically ~143 s (old skills on the PID: 282–284, ~120 s)</p>
+      </div>
+    </article>
+    <p class="note">An MPC can also plan toward where the targets are heading. That made the old skills weave into the poles, because they change their targets ten times a second. Fine-tuning them on it didn't make up the difference, so that option is off. The full story is in the repo, in <a href="https://github.com/ClassTech/RoboSubTasks1-3AI/blob/main/docs/pid_to_mpc.html">docs/pid_to_mpc.html</a>.</p>
   </section>
 
   <section aria-labelledby="compute">
     <h2 id="compute">How much computing the training took</h2>
     <div class="compute">
       <div style="display:grid;gap:0.75rem">
-        <div class="big">≈ 66 h<small>on one desktop</small></div>
-        <p>The training ran on a single 10-core Intel i9-10910 iMac, with no GPU. Each training run drove 9 simulators in parallel, and usually two runs shared the machine. That keeps all its cores busy for about 66 hours, or roughly <b>660 core-hours</b>.</p>
-        <p class="note">This is an estimate from the training logs of the 83 PPO runs still on disk (141 run-hours, about 64 hours of machine time) plus 2 hours of dance imitation. That includes 13 hours fine-tuning on the MPC. It leaves out the done detectors and the scoring, which took minutes each. Most of the time went to experiments. The chain of runs behind the final policies took about 25 hours, including the fine-tuning for the 7.5 kg sub.</p>
+        <div class="big">≈ 130 h<small>on one desktop</small></div>
+        <p>The training ran on a single 10-core Intel i9-10910 iMac, with no GPU. Each training run drove 9 simulators in parallel, and usually two runs shared the machine. That keeps all its cores busy for about 130 hours, or roughly <b>1,300 core-hours</b>.</p>
+        <p class="note">This is an estimate from the training logs of the PPO runs still on disk (about 270 run-hours, two runs usually sharing the machine) plus 2 hours of dance imitation. About half of it is the MPC work in December: fine-tunes, then the skills trained from scratch. It leaves out the done detectors and the scoring, which took minutes each. Most of the time went to experiments. The chain of runs behind the PID policies took about 25 hours, including the fine-tuning for the 7.5 kg sub; the new MPC skills took about 23 run-hours from scratch.</p>
       </div>
       <div class="bars" aria-label="Run-hours by skill">
         <p class="stat" style="margin-bottom:0.25rem">Run-hours by skill, all experiments</p>
-        <div class="bar"><span>Gate</span><div class="track"><div class="fill" style="width:19%"></div></div><span class="h">10 h</span></div>
-        <div class="bar"><span>Slalom</span><div class="track"><div class="fill" style="width:91%"></div></div><span class="h">49 h</span></div>
-        <div class="bar"><span>Turnaround</span><div class="track"><div class="fill" style="width:100%"></div></div><span class="h">54 h</span></div>
-        <div class="bar"><span>Dance (PPO)</span><div class="track"><div class="fill dance" style="width:52%"></div></div><span class="h">28 h</span></div>
-        <div class="bar"><span>Dance (imitation)</span><div class="track"><div class="fill dance" style="width:4%"></div></div><span class="h">2 h</span></div>
+        <div class="bar"><span>Gate</span><div class="track"><div class="fill" style="width:31%"></div></div><span class="h">35 h</span></div>
+        <div class="bar"><span>Slalom</span><div class="track"><div class="fill" style="width:100%"></div></div><span class="h">113 h</span></div>
+        <div class="bar"><span>Turnaround</span><div class="track"><div class="fill" style="width:83%"></div></div><span class="h">94 h</span></div>
+        <div class="bar"><span>Dance (PPO)</span><div class="track"><div class="fill dance" style="width:25%"></div></div><span class="h">28 h</span></div>
+        <div class="bar"><span>Dance (imitation)</span><div class="track"><div class="fill dance" style="width:2%"></div></div><span class="h">2 h</span></div>
         <p class="note">PPO alone never learned the dance well. Eight short rounds of imitating a hand-written controller did, in about 2 hours.</p>
       </div>
     </div>
