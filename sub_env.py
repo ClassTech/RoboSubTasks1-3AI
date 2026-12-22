@@ -220,8 +220,16 @@ class SubTaskEnv(gym.Env):
             self.controller.gains, self.dynamics = nominal, {}
             return
         rc, c = RandomizationConfig(), self.core.config
-        gains = {k: (v if k == "depth_i_clamp" else v * rng.uniform(*rc.pid_scale))
-                 for k, v in vars(nominal).items()}
+        # SUB_VARY_GAINS=0 keeps the PID's gains nominal (the physics still vary): the MPC ignores gains, so this
+        # compares the two controllers on the same model mismatch. The rng draws are the same either way.
+        vary_gains = os.environ.get("SUB_VARY_GAINS", "1") != "0"
+        gains = {}
+        for k, v in vars(nominal).items():
+            if k == "depth_i_clamp":
+                gains[k] = v
+            else:
+                scale = rng.uniform(*rc.pid_scale)
+                gains[k] = v * scale if vary_gains else v
         self.controller.gains = ControllerGains(**gains)
         d = {"inertia_yaw": rng.uniform(*rc.inertia_scale), "inertia_pitch": rng.uniform(*rc.inertia_scale),
              "drag_surge": rng.uniform(*rc.drag_scale), "drag_sway": rng.uniform(*rc.drag_scale),

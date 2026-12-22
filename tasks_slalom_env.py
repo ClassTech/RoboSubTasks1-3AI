@@ -34,6 +34,7 @@ with their tops 0.6-0.9 m deep and bottoms 1.5-1.8 m, and a lane only counts
 inside their span.
 """
 import math
+import os
 import random
 from dataclasses import dataclass
 from typing import List, Optional
@@ -50,11 +51,15 @@ HOLD_S = 3.0          # The episode carries on this long after the finish (CLEAR
                       # failures were the sub turning back across the set it had just passed
 LANE_HALF_M = 1.524 / 2
 TARGET_DEPTH_M = 1.25
-LEAD_IN_POLICY = "runs/tslalom18_785_s23/best_model.zip"   # With its done detector beside it
+# The skills that fly the lead-ins, each with its done detector beside it. SLALOM_LEAD_SLALOM, SLALOM_LEAD_GATE and
+# SLALOM_LEAD_TURNAROUND swap in others, so the slalom trains on the handoffs of the skills it will fly with (the
+# rate-mode slalom trained on these older ones and hit set 1's outer pole after the new gate's handoffs). Each flies
+# in its own turn mode, as recorded with it (tasks_mission._turn_mode).
+LEAD_IN_POLICY = os.environ.get("SLALOM_LEAD_SLALOM", "runs/tslalom18_785_s23/best_model.zip")
 LEAD_IN_MAX_S = 40.0
-GATE_LEAD_IN_POLICY = "runs/tgate5_785_s25/best_model.zip"   # With its done detector beside it
+GATE_LEAD_IN_POLICY = os.environ.get("SLALOM_LEAD_GATE", "runs/tgate5_785_s25/best_model.zip")
 GATE_DEPTH_LIMITS_M = (1.25, 1.65)   # The mission's limits on the gate skill's depth (tasks_mission.DEPTH_LIMITS)
-TURNAROUND_LEAD_IN_POLICY = "runs/tturn8_785_s22/best_model.zip"   # With its done detector beside it
+TURNAROUND_LEAD_IN_POLICY = os.environ.get("SLALOM_LEAD_TURNAROUND", "runs/tturn8_785_s22/best_model.zip")
 
 
 @dataclass
@@ -88,6 +93,10 @@ class TasksSlalomStarts:
                                           # detector fires, moving, as in the mission. From the placed starts the
                                           # mission's slalom went back through set 3 and straight across it again
                                           # (6 of 16 slalom failures in 180 missions)
+    outward_share: float = 0.0            # Training: of the starts after a gate or turnaround lead-in, shift the
+    outward_m: tuple = (0.2, 0.6)         # sub this far toward the lane's outer (white) pole and turn it this
+    outward_deg: tuple = (0.0, 25.0)      # far toward it: the handoffs the rate-mode slalom couldn't recover
+                                          # from (set 1's outer pole, 19 of 24 collisions in 300 missions)
     blind_share: float = 0.0              # Of the rest (per-set skill only, unused now): the slalom skill flies in from 2-3 m until the set leaves
                                           # the view (within 2.5 m), and the episode starts there, moving, with the
                                           # memory and dead reckoning it had: the blind crossing, where the
@@ -183,10 +192,12 @@ class TasksSlalomEnv(SubTaskEnv):
         before = self.set_index - self.direction
         if self.handoff and self.np_random.random() < self.starts.gate_lead_in_share:
             if self._fly_gate():
+                self._push_outward()
                 self.builder.reset()   # The slalom step starts with a fresh observation, as in the mission
                 obs = self._start_after_lead_in()
         elif self.back and self.np_random.random() < self.starts.back_lead_in_share:
             if self._fly_slalom(2, 1, self.lane, whole=True) and self._fly_turnaround():
+                self._push_outward()
                 self.builder.reset()   # The slalom step back starts with a fresh observation, as in the mission
                 obs = self._start_after_lead_in()
         elif self.np_random.random() < self.starts.blind_share:
@@ -198,12 +209,25 @@ class TasksSlalomEnv(SubTaskEnv):
             obs = self._start_after_lead_in()
         return obs, info
 
+    def _push_outward(self):
+        """Of the starts after a lead-in (outward_share): shift the sub toward the lane's outer pole and turn it
+        toward it, keeping its speed, as the worst handoffs in the mission left it."""
+        st, rng, s = self.starts, self.np_random, self.core.state
+        if st.outward_share <= 0 or rng.random() >= st.outward_share:
+            return
+        out = 1.0 if self.lane == "left" else -1.0    # Course y toward the outer (white) pole
+        s.y += out * rng.uniform(*st.outward_m)
+        s.heading = (s.heading + out * self.direction * rng.uniform(*st.outward_deg)) % 360
+        self.readings, self.detections = self.core.read_sensors(0.0), self.core.detect(0.0)
+
     def _lead_in_skill(self):
         if not hasattr(self, "_lead_in_parts"):
             from done_detector import DoneDetector, detector_path
             from gate_controllers import load_policy
+            from tasks_mission import _turn_mode
             model, norm = load_policy(LEAD_IN_POLICY)
             self._lead_in_parts = (model, norm, DoneDetector(detector_path(LEAD_IN_POLICY)))
+            self._lead_rate = {"slalom": _turn_mode(LEAD_IN_POLICY) == "rate"}
         return self._lead_in_parts
 
     def _fly_gate(self) -> bool:
@@ -215,10 +239,12 @@ class TasksSlalomEnv(SubTaskEnv):
         if not hasattr(self, "_gate_parts"):
             from done_detector import DoneDetector, detector_path
             from gate_controllers import load_policy
+            from tasks_mission import _turn_mode
             model, norm = load_policy(GATE_LEAD_IN_POLICY)
             self._gate_parts = (model, norm, DoneDetector(detector_path(GATE_LEAD_IN_POLICY)),
-                                TasksObservationBuilder(self.core.camera, "gate"))
-        model, norm, detector, b = self._gate_parts
+                                TasksObservationBuilder(self.core.camera, "gate"), _turn_mode(GATE_LEAD_IN_POLICY) == "rate")
+        model, norm, detector, b, rate = self._gate_parts
+        self.heading_cmd = None
         rng, s, info = self.np_random, self.core.state, self.core.course.info
         s.x = info["gate_x"] - 9.144
         s.y = info["gate_center_y"] + rng.uniform(-0.914, 0.914)
@@ -238,13 +264,13 @@ class TasksSlalomEnv(SubTaskEnv):
             for _ in range(int(2 * LEAD_IN_MAX_S / self.control_period)):
                 r = self.readings
                 obs = b.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y, r.imu.gyro_z,
-                               self.detections, side, action, self.control_period)
+                               self.detections, side, self._lead_seen(action, rate), self.control_period)
                 if detector.update(obs, r.heading):
                     new = [(p.line, p.direction, p.lane) for p in self.core.passes[passes:]]
                     return new == [("gate", 1, self.lane)]
                 action = np.clip(model.predict(norm.normalize_obs(obs), deterministic=True)[0], -1.0, 1.0)
                 action[1] = np.clip(action[1], lo, hi)
-                if not self._drive(action):
+                if not self._drive(action, rate):
                     return False
             return False
         finally:
@@ -257,9 +283,12 @@ class TasksSlalomEnv(SubTaskEnv):
         if not hasattr(self, "_turnaround_parts"):
             from done_detector import DoneDetector, detector_path
             from gate_controllers import load_policy
+            from tasks_mission import _turn_mode
             model, norm = load_policy(TURNAROUND_LEAD_IN_POLICY)
-            self._turnaround_parts = (model, norm, DoneDetector(detector_path(TURNAROUND_LEAD_IN_POLICY)))
-        model, norm, detector = self._turnaround_parts
+            self._turnaround_parts = (model, norm, DoneDetector(detector_path(TURNAROUND_LEAD_IN_POLICY)),
+                                      _turn_mode(TURNAROUND_LEAD_IN_POLICY) == "rate")
+        model, norm, detector, rate = self._turnaround_parts
+        self.heading_cmd = None
         b, passes = self.builder, len(self.core.passes)
         b.start_heading, b.frames = None, deque(maxlen=b.stack)
         detector.reset()
@@ -267,19 +296,32 @@ class TasksSlalomEnv(SubTaskEnv):
         for _ in range(int(LEAD_IN_MAX_S / self.control_period)):
             r = self.readings
             obs = b.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y, r.imu.gyro_z,
-                           self.detections, self.side, action, self.control_period)
+                           self.detections, self.side, self._lead_seen(action, rate), self.control_period)
             if detector.update(obs, r.heading):
                 return len(self.core.passes) == passes
             action = np.clip(model.predict(norm.normalize_obs(obs), deterministic=True)[0], -1.0, 1.0)
-            if not self._drive(action):
+            if not self._drive(action, rate):
                 return False
         return False
 
-    def _drive(self, action) -> bool:
-        """One control period toward the action's setpoints, without this skill's scoring. False on a collision."""
-        from sub_env import DEPTH_MAX, DEPTH_MIN, HEADING_CHANGE_DEG
+    def _lead_seen(self, action, rate: bool) -> np.ndarray:
+        """A lead-in skill's last action as its observation shows it (in rate mode, the held target's lead)."""
+        own, self.turn_rate_mode = self.turn_rate_mode, rate
+        try:
+            return self.observed_action(action)
+        finally:
+            self.turn_rate_mode = own
+
+    def _drive(self, action, rate: bool = False) -> bool:
+        """One control period toward the action's setpoints, without this skill's scoring, turning as a lead-in
+        skill in rate mode (rate) would. False on a collision."""
+        from sub_env import DEPTH_MAX, DEPTH_MIN
         a = np.clip(action, -1.0, 1.0)
-        heading = (self.readings.heading + HEADING_CHANGE_DEG * float(a[0])) % 360
+        own, self.turn_rate_mode = self.turn_rate_mode, rate
+        try:
+            heading = self._turn_target(float(a[0]))
+        finally:
+            self.turn_rate_mode = own
         depth = min(max(DEPTH_MIN + (float(a[1]) + 1) / 2 * (DEPTH_MAX - DEPTH_MIN), self.MIN_TARGET_DEPTH_M),
                     self.MAX_TARGET_DEPTH_M)
         dt, hits = self.core.config.physicsDt, self.core.collision_count
@@ -318,10 +360,12 @@ class TasksSlalomEnv(SubTaskEnv):
         detector.reset()
         side = 1 if (lane == "left") == (direction > 0) else -1   # Relative to the sub
         action = np.zeros(3, dtype=np.float32)
+        rate = self._lead_rate["slalom"]
+        self.heading_cmd = None
         for _ in range(int((3 if whole else 1) * LEAD_IN_MAX_S / self.control_period)):
             r = self.readings
             obs = self.builder.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_y, r.imu.gyro_z,
-                                      self.detections, side, action, self.control_period)
+                                      self.detections, side, self._lead_seen(action, rate), self.control_period)
             if until_blind:
                 b = self.builder
                 if len(self.core.passes) > passes:
@@ -335,7 +379,7 @@ class TasksSlalomEnv(SubTaskEnv):
                     return new == [(f"slalom {i}", 1, lane) for i in (1, 2, 3)]
                 return new == [(f"slalom {set_index + 1}", direction, lane)]
             action = np.clip(model.predict(norm.normalize_obs(obs), deterministic=True)[0], -1.0, 1.0)
-            if not self._drive(action):
+            if not self._drive(action, rate):
                 return False
         return False
 
@@ -346,6 +390,7 @@ class TasksSlalomEnv(SubTaskEnv):
         b = self.builder
         if not keep_observation:
             b.start_heading, b.frames = None, deque(maxlen=b.stack)
+        self.heading_cmd = None   # The episode's own held target starts where it takes over, as in the mission
         self.target_heading, self.target_depth = self.readings.heading, self.readings.depth
         self.time, self.energy = 0.0, 0.0
         self._passes_seen, self._collisions_seen = len(self.core.passes), self.core.collision_count

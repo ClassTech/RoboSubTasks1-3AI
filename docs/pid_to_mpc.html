@@ -98,7 +98,7 @@
   <div class="kicker">Experiment report</div>
   <h1>From PID to MPC under learned skills</h1>
   <p class="dek">A better low-level controller made the learned mission look worse: the sub weaved. The weave turned out to be the learned pilots' own steering, which the old controller had been quietly hiding. Penalties, filters and retraining didn't remove it. Changing what the pilots' turn command means did.</p>
-  <div class="meta">December 17, 2026, updated December 21 · Douglas Johnson · Lives in the repo at <code>docs/pid_to_mpc.html</code>; the design document (<code>docs/design.html</code>) describes the system it changes</div>
+  <div class="meta">December 17, 2026, updated December 22 · Douglas Johnson · Lives in the repo at <code>docs/pid_to_mpc.html</code>; the design document (<code>docs/design.html</code>) describes the system it changes</div>
 </header>
 
 <nav class="toc" aria-label="Contents">
@@ -113,6 +113,7 @@
     <li><a href="#pio">Pilot-induced oscillation</a></li>
     <li><a href="#scratch">Retraining from scratch</a></li>
     <li><a href="#rate">The fix: rate command, heading hold</a></li>
+    <li><a href="#varied">Varied physics</a></li>
     <li><a href="#lessons">Lessons</a></li>
     <li><a href="#engineering">Engineering notes</a></li>
     <li><a href="#next">What's next</a></li>
@@ -124,7 +125,7 @@
 <p class="lede">Model-predictive control (MPC) beat the PID loops on every test of the controller alone: turns settled in 3.3 s instead of 4.65 s, holds wobbled at 3.6°/s instead of 11°/s, and the victory dance went from 77% to 96–98% complete. With the learned skills flying on top, the mission scored the same (282 vs 284 of 300). But in the camera, the heading weaved about 6° each way, where it had moved less than 1°.</p>
 <p>The weave isn't the MPC misbehaving; with steady commands it holds heading within 0.4°. It is the skills' steering. They were trained on the soft PID, which responded too slowly to pass their quick corrections through. The crisp MPC passes them through, and the pilot and the sub form a loop that swings, which aviation calls <em>pilot-induced oscillation</em>.</p>
 <p>Rate limits broke the skills, reward costs made them slower without making them smoother, and command filters made the weave worse. Training the skills from scratch on the MPC didn't remove it either, and neither did filtering the camera bearing or a perfect detector. <strong>A learned policy is fitted to the whole system below it</strong>, and part of that system was the turn command itself.</p>
-<p>Each step, the skills set a heading target relative to wherever the nose pointed at that moment, so the target moved with the sub and nothing below the pilot held a heading. Changing the turn command to work like a fly-by-wire stick fixed it: the command now moves a held heading target, and zero holds it. With no weave cost at all, skills trained from scratch this way swing a median of <strong>1.8°</strong> (PID 0.9°, MPC with the old skills 5.9°). They complete 263 of 300 missions against 284, and take about 25 s longer, mostly in a slalom that is careful around the poles.</p>
+<p>Each step, the skills set a heading target relative to wherever the nose pointed at that moment, so the target moved with the sub and nothing below the pilot held a heading. Changing the turn command to work like a fly-by-wire stick fixed it: the command now moves a held heading target, and zero holds it. With no weave cost at all, skills trained from scratch this way swing a median of <strong>1.8°</strong> (PID 0.9°, MPC with the old skills 5.9°). They complete 263 of 300 missions against 284, and take about 25 s longer, mostly in a slalom that is careful around the poles. On subs whose mass, drag, inertia and thrust differ from the MPC's model by up to 30%, the MPC lost nothing: 281 missions with the original skills against the PID's 277–278.</p>
 
 <figure>
   <div class="bars" role="table" aria-label="Mission success and heading weave by approach">
@@ -273,11 +274,28 @@
     <tr><td>New gate (best of two seeds), old slalom and turnaround</td><td class="num">279</td><td class="num">125 s</td><td class="num">29 · 124 · 42</td></tr>
     <tr><td>New gate, slalom and turnaround (slalom from scratch, 6M steps)</td><td class="num">241</td><td class="num">145 s</td><td class="num">27 · 56 · 27</td></tr>
     <tr><td>Plus the slalom fine-tuned (best of two seeds)</td><td class="num">263</td><td class="num">143 s</td><td class="num">28 · 54 · 19</td></tr>
+    <tr><td>Slalom fine-tuned again, on the new gate's and turnaround's handoffs</td><td class="num">269</td><td class="num">141 s</td><td class="num">27 · 55 · 21</td></tr>
     <tr class="ref"><td><em>PID, original skills</em></td><td class="num"><em>284</em></td><td class="num"><em>118 s</em></td><td class="num"><em>59 · 87 · 17</em></td></tr>
   </tbody>
 </table></div>
 <p>The gate trained this way weaved a third as much as the same training with the old command (change 29 against 92–95), at the PID's level or below, with no cost on weaving. The slalom, the leg with the most turning, fell from 136–144 to 54. On the paper's own measure the new skills swing a median of 1.8° (90th percentile 6.9°), against the PID's 0.9° (6.6°) and the old skills' 5.9° on the MPC (15.2°). On 300 fresh starts they completed 259.</p>
-<p>What they give up is reliability in the slalom and some speed. The slalom from scratch reached about 74% on its own tests, against 83% for the scripted pilot and 89% for the best slalom with the old command, and fine-tuning past its best checkpoint didn't raise it. Most of its failures are collisions with the poles (24 of 37 failed missions), and the whole mission takes about 25 s longer. The original skills and the dance keep the old command: each skill records its turn mode with its policy, and the mission runner applies it per skill.</p>
+<p>What they give up is reliability in the slalom and some speed. The slalom from scratch reached about 74% on its own tests, against 83% for the scripted pilot and 89% for the best slalom with the old command, and fine-tuning past its best checkpoint didn't raise it. Most of its failures are collisions with the poles (24 of 37 failed missions), and the whole mission takes about 25 s longer. Most of those collisions were head-on into the first set's outer pole in the right lane, after the new gate had handed over off-center and turned outward (19 of 24); the slalom had trained behind the old gate. Fine-tuning it on the new skills' handoffs, with 30% of its starts pushed up to 0.6 m and 25° toward the outer pole, cut those hits to 14 and raised the mission to 269 without adding weave. The original skills and the dance keep the old command: each skill records its turn mode with its policy, and the mission runner applies it per skill.</p>
+
+<h2 id="varied">Varied physics</h2>
+<p>The MPC plans with a model of the sub, and the mission scores above all used a sub that matches that model exactly. A real sub won't: its mass was only estimated, and drag and thrust are guesses. So every mission was flown again on a varied sub. Each start scales the mass (0.8–1.2×), each drag coefficient (0.8–1.2×), the yaw and pitch inertia (0.7–1.3×) and the thrust (0.9–1.1×), as in training. The MPC kept planning with the nominal model. The training randomization also scales the PID's gains, which the MPC doesn't use, so the PID was scored both ways.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Controller and skills</th><th class="num">Nominal sub</th><th class="num">Varied sub</th><th class="num">Median time, varied</th></tr></thead>
+  <tbody>
+    <tr><td>PID, original skills, gains varied too</td><td class="num">284</td><td class="num">278</td><td class="num">120 s</td></tr>
+    <tr><td>PID, original skills, physics only</td><td class="num">284</td><td class="num">277</td><td class="num">121 s</td></tr>
+    <tr><td>MPC, original skills</td><td class="num">282</td><td class="num">281</td><td class="num">117 s</td></tr>
+    <tr><td>MPC, new turn command</td><td class="num">263</td><td class="num">253</td><td class="num">143 s</td></tr>
+    <tr><td>MPC, new turn command, slalom fine-tuned on handoffs</td><td class="num">269</td><td class="num">256</td><td class="num">141 s</td></tr>
+  </tbody>
+</table></div>
+<p>With the original skills, the MPC lost nothing to the model error and finished level with the PID or slightly ahead. The new skills dropped 10–13 missions, nearly all to more slalom collisions (29–30). With about ±4 of noise on each score, that drop is suggestive, not proven. The slalom was already their weak leg, and a sub that turns or brakes a little differently leans on it harder.</p>
+<p>The controller tests show why the MPC doesn't mind. Over 100 varied subs it settled a 90° turn in 3.3 s (worst 3.4 s) with 0.3° overshoot (worst 0.7°), held still with a yaw rate of 1.1°/s RMS (worst 1.6°/s), and kept depth within 1 cm on average (worst 2.5 cm, in a turn combined with a rise). Its plan is redone every 0.05 s from the measured state, so a wrong model mostly costs a slightly wrong plan that the next solve corrects. The one place it shows is heading at full surge: the drift doubles to 1.6° on average, 4.5° at worst. The MPC has no integral action on heading, so a mismatch in drag or thrust becomes a small steady offset.</p>
+<p>This also settles whether machine learning is needed for the low-level control. A network that estimates the sub's actual parameters for the MPC, or a learned correction on top of it, would have almost nothing to fix here. Within ±30% the controller isn't what limits the missions; the pilots are. Learned models would earn their place against larger or structural errors this sim doesn't have: currents, a weak thruster, a tether.</p>
 
 <h2 id="lessons">Lessons</h2>
 <div class="lessons">
@@ -303,8 +321,8 @@
 
 <h2 id="next">What's next</h2>
 <ol>
-  <li><strong>The slalom's collisions.</strong> Most of the new skills' lost missions are slalom collisions. More training starts close to the poles, or a slalom trained with the new command from the start of its lead-ins, may close the gap to the old skills.</li>
-  <li><strong>Score with varied physics.</strong> All the mission scores here use the nominal sub. The MPC flies from a model, so it may suffer more than the PID when the real sub's mass, drag or thrust differ from the estimates.</li>
+  <li><strong>The slalom's collisions.</strong> Most of the new skills' lost missions are slalom collisions, mostly head-on into the first set's outer pole after the new gate hands over off-center and turned outward. A fine-tune on the new gate's and turnaround's handoffs, with some starts pushed toward the outer poles, raised the mission from 263 to 269. A gate that hands over straight is the next thing to try.</li>
+  <li><strong>Integral action on heading.</strong> The only cost of model error found was a steady heading offset of a few degrees at full surge. An integral term or a disturbance estimate in the MPC would remove it, far more cheaply than learning the model.</li>
   <li><strong>Then preview again.</strong> It failed because the commands reversed before the plan could pay off. Skills that move a held target change it smoothly, and a plan toward where it is going may now pay off.</li>
   <li><strong>The dance with the new command.</strong> The dance already points at targets relative to its starting heading, which is close to holding; it flies well on the MPC as it is.</li>
 </ol>
@@ -312,12 +330,12 @@
 <h2 id="methods">Methods</h2>
 <ul>
   <li><strong>Mission scores:</strong> 300 missions on the selection starts (seeds 10000–10299), without the dance, with the noisy detector and the nominal sub. Settings were chosen there and confirmed on fresh starts (20000+). About ±4 of 300 is noise.</li>
-  <li><strong>What varies between starts:</strong> the gate's and slalom's depths, the slalom sets' sideways shifts, the sub's start position and heading, the detector's noise (box jitter, misses, false positives, 30–150 ms latency) and the sensors' noise. The sub's own physics vary only in training.</li>
+  <li><strong>What varies between starts:</strong> the gate's and slalom's depths, the slalom sets' sideways shifts, the sub's start position and heading, the detector's noise (box jitter, misses, false positives, 30–150 ms latency) and the sensors' noise. The sub's own physics vary only in training, except in <a href="#varied">Varied physics</a>, which uses the training ranges (<code>--randomize</code>; <code>SUB_VARY_GAINS=0</code> keeps the PID's gains nominal). The controller tests use 40 varied subs, 100 in that section.</li>
   <li><strong>Weave and smoothness:</strong> 20 missions (seeds 10001–10020) per setting, measured only while a skill flies. Treat differences under about 1° as noise. The per-leg <em>change</em> uses 40 missions (seeds 10001–10040).</li>
   <li><strong>Training:</strong> from scratch, learning rate 3×10⁻⁴ (gate 4M steps, slalom 6M, turnaround 2M); fine-tunes, 10⁻⁴. The rate falls linearly to 0 over each run. PPO, two seeds per setting, varied dynamics in training, best checkpoint on 100 test episodes every 100,000 steps, then a done detector per policy.</li>
 </ul>
 
-<footer>RoboSubTasks1-3AI · ClassTech · A report on the MPC experiment, December 2026, updated December 21. The design document remains the system's source of truth.</footer>
+<footer>RoboSubTasks1-3AI · ClassTech · A report on the MPC experiment, December 2026, updated December 22. The design document remains the system's source of truth.</footer>
 </div>
 </body>
 </html>

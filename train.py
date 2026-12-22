@@ -79,7 +79,8 @@ def env_kwargs(task: str, args, scoring: bool = False) -> dict:
     if task == "tasks_slalom" and not scoring and (args.back_lead_ins or args.gate_lead_ins):
         from tasks_slalom_env import TasksSlalomStarts
         return {"starts": TasksSlalomStarts(back_lead_in_share=args.back_lead_ins,
-                                            gate_lead_in_share=args.gate_lead_ins), **randomize}
+                                            gate_lead_in_share=args.gate_lead_ins,
+                                            outward_share=args.outward_starts), **randomize}
     return randomize
 
 
@@ -293,6 +294,8 @@ def main():
     parser.add_argument("--gate-handoffs", type=float, default=0.0,
                         help="Tasks gate, training only: share of return starts placed as the slalom hands over "
                              "(just past set 1, near the lane's line, moving)")
+    parser.add_argument("--outward-starts", type=float, default=0.0,
+                        help="Slalom training only: share of lead-in starts shifted and turned toward the lane's outer pole")
     parser.add_argument("--gate-lead-ins", type=float, default=0.0,
                         help="Slalom training only: share of gate-handoff starts flown in by the gate skill from RoboSim's start")
     parser.add_argument("--log-std-init", type=float, default=0.0,
@@ -319,7 +322,8 @@ def main():
                  target_kl=args.target_kl or None,
                  policy_kwargs=dict(net_arch=[128, 128], log_std_init=args.log_std_init))
     with open(os.path.join(run_dir, "config.json"), "w") as f:
-        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "SUB_SURGE_STEP", "SUB_TURN_STEP", "TURN_MODE")
+        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "SUB_SURGE_STEP", "SUB_TURN_STEP", "TURN_MODE",
+                                         "SLALOM_LEAD_SLALOM", "SLALOM_LEAD_GATE", "SLALOM_LEAD_TURNAROUND")
                       if k in os.environ}
         json.dump({**vars(args), "controller": controller, "ppo": hyper}, f, indent=2)
     torch.set_num_threads(args.threads)
