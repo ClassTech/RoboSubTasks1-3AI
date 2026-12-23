@@ -118,6 +118,9 @@ MPC_GATE_POLICY = "runs/tgate_hand_s84/best_model.zip"
 MPC_SLALOM_POLICY = "runs/tslalom_yawp_s97/best_model.zip"
 MPC_TURNAROUND_POLICY = "runs/tturn_scratch_s62/best_model.zip"
 DANCE_POLICY = "runs/tdance_bc8/best_model.zip"
+# Pauses ~1 s at each quarter of the roll, for the judges to see (DANCE_ROLL=target, tasks_dance_env.py): on the MPC
+# 200/200 dances nominal, 198 varied, 84 s (tdance_bc8 75 s); missions 276/300 with it (275 with tdance_bc8)
+MPC_DANCE_POLICY = "runs/tdance_roll_bc2/best_model.zip"
 DANCE_GIVE_UP_S = 120.0   # The dance's time limit in training
 SETTLE_DEPTH_M, SETTLE_DPS, SETTLE_GIVE_UP_S = 0.1, 0.1, 10.0   # After the dance: back to HOLD_DEPTH_M before the slalom
 OUT, BACK = 1, -1      # The side relative to the side chosen at the gate: the same, or (coming back) the other
@@ -127,21 +130,27 @@ HOLD_DEPTH_M = 1.3
 
 
 def default_skills() -> dict:
-    """The gate, slalom and turnaround policies for the low-level controller in use (sub_env.make_controller):
+    """The gate, slalom, turnaround and dance policies for the low-level controller in use (sub_env.make_controller):
     the MPC's own set when SUB_CONTROLLER is "mpc", else the PID's."""
     if os.environ.get("SUB_CONTROLLER") == "mpc":
-        return {"gate": MPC_GATE_POLICY, "slalom": MPC_SLALOM_POLICY, "turnaround": MPC_TURNAROUND_POLICY}
-    return {"gate": GATE_POLICY, "slalom": SLALOM_POLICY, "turnaround": TURNAROUND_POLICY}
+        return {"gate": MPC_GATE_POLICY, "slalom": MPC_SLALOM_POLICY, "turnaround": MPC_TURNAROUND_POLICY,
+                "dance": MPC_DANCE_POLICY}
+    return {"gate": GATE_POLICY, "slalom": SLALOM_POLICY, "turnaround": TURNAROUND_POLICY, "dance": DANCE_POLICY}
 
 
-def _turn_mode(policy_path: str) -> str:
-    """The TURN_MODE a policy trained with (its run's config.json), 'relative' if none was recorded."""
+def _recorded(policy_path: str, key: str, default: str) -> str:
+    """A controller setting a policy trained with (its run's config.json), default if none was recorded."""
     import json
     cfg = os.path.join(os.path.dirname(policy_path), "config.json")
     if not os.path.exists(cfg):
-        return "relative"
+        return default
     with open(cfg) as f:
-        return json.load(f).get("controller", {}).get("TURN_MODE", "relative")
+        return json.load(f).get("controller", {}).get(key, default)
+
+
+def _turn_mode(policy_path: str) -> str:
+    """The TURN_MODE a policy trained with, 'relative' if none was recorded."""
+    return _recorded(policy_path, "TURN_MODE", "relative")
 
 
 class TasksMissionRunner:
@@ -171,9 +180,12 @@ class TasksMissionRunner:
     name = "tasks_mission"
 
     def __init__(self, gate_path: Optional[str] = None, slalom_path: Optional[str] = None,
-                 turnaround_path: Optional[str] = None, dance_path: Optional[str] = DANCE_POLICY):
-        """A skill path left None is default_skills()'s for the controller in use. dance_path None leaves the dance out."""
+                 turnaround_path: Optional[str] = None, dance_path: Optional[str] = "default"):
+        """A skill path left None (the dance's "default") is default_skills()'s for the controller in use.
+        dance_path None leaves the dance out."""
         defaults = default_skills()
+        if dance_path == "default":
+            dance_path = defaults["dance"]
         gate_path, slalom_path, turnaround_path = (gate_path or defaults["gate"], slalom_path or defaults["slalom"],
                                                    turnaround_path or defaults["turnaround"])
         from done_detector import DoneDetector, detector_path
@@ -185,6 +197,7 @@ class TasksMissionRunner:
             self.rate_mode[skill] = _turn_mode(path) == "rate"   # How the skill trained to turn (sub_env TURN_MODE)
         self.plan = PLAN if dance_path else [step for step in PLAN if step[0] != "dance"]
         self.dance_policy = load_policy(dance_path) if dance_path else None
+        self.dance_roll = _recorded(dance_path, "DANCE_ROLL", "push") if dance_path else "push"   # tasks_dance_env
         self.last_action = None
 
     def reset(self, env):
@@ -192,7 +205,8 @@ class TasksMissionRunner:
         cam = env.core.camera
         from tasks_dance_env import DanceDriver, DanceObservation
         self.builders = {"gate": TasksObservationBuilder(cam, "gate"), "slalom": TasksObservationBuilder(cam, "slalom")}
-        self.dance_obs, self.dancer = DanceObservation(), DanceDriver(env.controller, env.control_period)
+        self.dance_obs = DanceObservation(mode=self.dance_roll)
+        self.dancer = DanceDriver(env.controller, env.control_period, self.dance_roll)
         self.normal_gains = None
         self.side = None                 # +1 left / -1 right, relative to the sub going out
         self.step_index = -1
@@ -289,17 +303,20 @@ class TasksMissionRunner:
         from tasks_dance_env import LEVEL_HOLD_S, ROLL_PASS_DEG
         o = self.dance_obs
         level_again = o.rolled_most > 360.0 - ROLL_PASS_DEG and o.level >= LEVEL_HOLD_S + 0.5
+        if self.dance_roll == "target":   # Its level counts time at any quarter: only the last one, back at 0, ends it
+            level_again = level_again and abs(o.rolled) < ROLL_PASS_DEG
         return level_again or env.time - self.dance_start >= DANCE_GIVE_UP_S
 
     def _dance_step(self, env):
         model, norm = self.dance_policy
         r = env.readings
         obs = self.dance_obs.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_z, r.roll, r.imu.gyro_x,
-                                    self.dancer.turn_target, env.control_period)
+                                    self.dancer.turn_target, env.control_period, self.dancer.roll_target)
         self.last_obs = obs
         a = np.asarray(model.predict(norm.normalize_obs(np.clip(obs, -10.0, 10.0)), deterministic=True)[0],
                        dtype=np.float32)
-        env.target_heading, env.target_depth, driver = self.dancer.act(a, r.heading, self.dance_obs.turned)
+        env.target_heading, env.target_depth, driver = self.dancer.act(a, r.heading, self.dance_obs.turned, r.roll,
+                                                                       self.dance_obs.rolled)
         self.last_action = np.clip(a, -1.0, 1.0)
         return env.step_with_driver(driver)
 

@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tasks_dance_env import STAGES, TasksDanceEnv   # noqa: E402
+from tasks_dance_env import ROLL_PAUSE_S, STAGES, TasksDanceEnv   # noqa: E402
 
 LOG_STD = -1.0   # The spread the checkpoint starts PPO with
 
@@ -46,6 +46,12 @@ def teacher_action(env: TasksDanceEnv) -> np.ndarray:
         turn = 0.0
     if axis == "yaw":
         return np.array([turn, 0.0, 0.0])
+    if env.roll_mode == "target":   # Push the roll target on a quarter at a time, pausing ROLL_PAUSE_S at each
+        target = env.dancer.roll_target
+        roll = float(np.sign(angle - target)) if abs(angle - target) > 20 else 0.0
+        if target % 90.0 == 0.0 and b.level < ROLL_PAUSE_S:   # At a quarter: there and still for the pause first
+            roll = 0.0
+        return np.array([turn, 0.0, roll])
     err = angle - b.rolled
     if stage == len(STAGES) - 1:   # Level again: the env's leveler settles it
         roll = 0.0
@@ -143,6 +149,11 @@ def main():
 
     run_dir = os.path.join("runs", args.name)
     os.makedirs(run_dir, exist_ok=True)
+    import json
+    with open(os.path.join(run_dir, "config.json"), "w") as f:   # As train.py records it; the mission reads DANCE_ROLL
+        json.dump({"args": vars(args), "controller": {k: os.environ[k] for k in ("SUB_CONTROLLER", "DANCE_ROLL",
+                                                                              "MPC_YAW_PRIORITY") if k in os.environ}},
+                  f, indent=2)
     path = os.path.join(run_dir, "best_model.zip")
     torch.manual_seed(args.seed)
     model, venv = new_model()

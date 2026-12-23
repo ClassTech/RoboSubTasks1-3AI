@@ -120,6 +120,7 @@ This repo starts from RoboSubQualAI (copied 2026-10-22, fresh history). Everythi
 - [x] MPC yaw priority in the thrusters' ramp (MPC_YAW_PRIORITY, default on): the full-surge "drift" was a surge-step yaw kick, not an offset (worst 4.5 -> 1.1 deg); it was also part of the weave.
 - [x] Gate fine-tuned to hand over straight (--gate-handoff-weight 6, tgate_hand_s84), slalom fine-tuned behind it on the fixed controller (tslalom_yawp_s97): 282/300 (fresh 278, varied 282), swing 0.7 deg (PID 0.9). Preview: 277, stays off. tools/open_items_round.sh.
 - [x] The final set is the MPC's default (tasks_mission.default_skills(); the PID keeps the original skills): 282/300 without the dance, 140 s; 275/300 with it, 215 s, 295 full dances.
+- [x] Dance pauses ~1 s at each roll quarter (for clarity; judged as before): DANCE_ROLL=target, a roll target held by a PD with an adaptive push against the righting moment (fixed: teacher 33/50 varied; adaptive 100/100). Imitated on the MPC: `tdance_roll_bc2` 200/200, 198 varied, 84 s (bc8 75 s); missions 276/300 with it, 224 s, 295 full dances (bc8 275, 215 s). The MPC's default dance; the PID keeps bc8 (pausing teacher 66% on the PID).
 - [ ] Rate-command set: ~140 s vs the original skills' ~118 s.
 - [ ] Dances lost to the judges while the sub's own count went on (e.g. 2-3 stops counted, the rest flown): a heading stop it counted that they didn't.
 - [ ] Optional: retrain the skills on the halved heading gains (smoother on the real thrust).

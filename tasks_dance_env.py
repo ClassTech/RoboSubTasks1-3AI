@@ -11,10 +11,11 @@ Yaw, then roll (RoboSim's order):
          measured from the heading the dance started on (so small errors don't add up
          stop to stop, and the magnetometer's offset cancels).
   roll   a full roll right (right side down), then a full roll back left: eight more
-         quarters, each counted on reaching it (within ROLL_PASS_DEG) with no hold: rolled
-         past ~60 deg the side thrusters can't hold the sub there, and on its side or
-         upside down they push it sideways and the buoyant sub rises. The last quarter,
-         level again, is held still for LEVEL_HOLD_S.
+         quarters, each counted on reaching it (within ROLL_PASS_DEG) with no hold. (Written
+         at 3.56 N, when rolled past ~60 deg the side thrusters couldn't hold the sub there.
+         At 7.85 N they can, and with DANCE_ROLL=target the dance pauses ROLL_PAUSE_S at
+         each quarter for the judges to see; they still count it on reaching it.) The last
+         quarter, level again, is held still for LEVEL_HOLD_S.
 Judged on the true heading and roll, as the judges see them. Roll's numbers are
 guesses (config.py: nothing measured), so training varies the righting moment widely.
 
@@ -111,6 +112,32 @@ TURN_COMMIT_DEG = 15.0
 SEGMENT_SECONDS = 15.0
 ROLL_DEAD = 0.4
 LEVEL_P, LEVEL_D = 1 / 40.0, 1 / 200.0   # Roll effort per deg, per deg/s
+# DANCE_ROLL=target (recorded in the dance run's config.json; the mission reads it per policy): the roll action
+# moves a roll target as the turn action moves the turn target (ROLL_DPS past ROLL_DEAD, at most a quarter a
+# push, snapping to a quarter on release), and a PD with a push against the nominal righting moment holds it.
+# At 7.85 N the side pair gives ~3.6 N m against at most 2.0 N m of righting, so every quarter can be held
+# (on its side the corner thrusters hold depth: controller.py). The teacher pauses ROLL_PAUSE_S at each quarter,
+# for the judges to see; they still count a quarter on reaching it. Default "push": the open-loop roll above.
+ROLL_DPS = 120.0
+ROLL_LIMITS_DEG = (0.0, 360.0)
+ROLL_P, ROLL_D = 1 / 30.0, 1 / 150.0    # Roll effort per deg off the target, per deg/s
+ROLL_PAUSE_S = 1.0
+ROLL_ADAPT, ROLL_ADAPT_MAX = 0.04, 0.6   # The push against the righting moment adapts: effort per sin(roll), per deg s
+                                         # off the target (the righting moment is a guess, varied 0.5-1.5x in training)
+
+
+def roll_mode() -> str:
+    import os
+    return os.environ.get("DANCE_ROLL", "push")
+
+
+def snap_quarter(target: float, direction: float) -> float:
+    """A released target: on to the next quarter the way it was moving if past TURN_COMMIT_DEG, else back."""
+    if direction < 0:
+        return 90.0 * math.floor((target + TURN_COMMIT_DEG) / 90.0)
+    if direction > 0:
+        return 90.0 * math.ceil((target - TURN_COMMIT_DEG) / 90.0)
+    return 90.0 * round(target / 90.0)
 TARGET_DEPTH_M = 1.3
 DEPTH_RANGE_M = (1.0, 1.8)   # Deep before rolling: the rolls use all the vertical thrust, and the sub rises ~0.1 m/s
 HEADING_GAIN_SCALE = 0.5     # The heading gains halved: at the real thrust the defaults wobble up to 14 deg/s
@@ -121,8 +148,9 @@ FIELDS = ["depth", "depth_rate", "pitch", "yaw_rate", "turned", "deepest", "stil
 
 class DanceObservation:
     """The dance's observation, from the depth sensor, IMU and magnetometer."""
-    def __init__(self, stack: int = 4):
-        self.stack, self.fields = stack, FIELDS
+    def __init__(self, stack: int = 4, mode: str = "push"):
+        """mode "target": the level field counts the time at the roll target and still, not only level."""
+        self.stack, self.fields, self.mode = stack, FIELDS, mode
         self.index = {f: i for i, f in enumerate(FIELDS)}
         self.frame_size = len(FIELDS)
         self.size = self.frame_size * stack
@@ -137,7 +165,8 @@ class DanceObservation:
         self._last_heading = self._last_roll = None
         self.frames: deque = deque(maxlen=self.stack)
 
-    def update(self, depth, depth_rate, heading, pitch, yaw_rate, roll, roll_rate, target, dt) -> np.ndarray:
+    def update(self, depth, depth_rate, heading, pitch, yaw_rate, roll, roll_rate, target, dt,
+               roll_target: float = 0.0) -> np.ndarray:
         if self._last_heading is not None:
             self.turned += angle_diff(heading, self._last_heading)
             self.rolled += angle_diff(roll, self._last_roll)
@@ -149,7 +178,8 @@ class DanceObservation:
         if target % 90.0 == 0.0 and target != self._last_target:   # Settled on another quarter (not mid-push)
             self.stop_done, self._last_target = False, target
         self.stop_done = self.stop_done or self.still >= STOP_DONE_S
-        level = abs(roll) < STOP_DEG and abs(math.degrees(roll_rate)) < 2 * STILL_DPS
+        off = self.rolled - roll_target if self.mode == "target" else roll
+        level = abs(off) < STOP_DEG and abs(math.degrees(roll_rate)) < 2 * STILL_DPS
         self.level = self.level + dt if level else 0.0
         r = math.radians(roll)
         frame = np.asarray([depth / 2.0, depth_rate / 0.5, pitch / 20.0, yaw_rate / 1.0,
@@ -166,26 +196,43 @@ class DanceObservation:
 
 class DanceDriver:
     """The dance's actions as setpoints and thruster commands, for its env and for the mission."""
-    def __init__(self, controller, control_period: float):
-        self.controller, self.control_period = controller, control_period
+    def __init__(self, controller, control_period: float, mode: str = "push", config=None):
+        """mode: "push" (open-loop roll) or "target" (DANCE_ROLL). config: the nominal SimulationConfig, for
+        the feedforward against the righting moment."""
+        from config import SimulationConfig
+        c = config or SimulationConfig()
+        self.controller, self.control_period, self.mode = controller, control_period, mode
+        self.roll_ff = c.rollRightingMoment / (2 * c.thrusterMaxForce * c.thrusterArm)   # Effort per sin(roll)
         self.reset()
 
-    def reset(self, turned: float = 0.0):
+    def reset(self, turned: float = 0.0, rolled: float = 0.0):
         self.turn_target, self.turn_dir = turned, 0.0   # turn_dir: the way it last slewed, + counterclockwise
         self.turn_from = turned   # The quarter this push started from
+        self.roll_target, self.roll_dir, self.roll_from = rolled, 0.0, rolled
+        self.roll_adapt = 0.0   # Learned correction to roll_ff
 
-    def act(self, action, heading: float, turned: float):
-        """Returns (target heading, target depth, driver) for one control period; turned is the
-        observation's own count of the heading turned since the dance began."""
+    def act(self, action, heading: float, turned: float, roll: float = 0.0, rolled: float = 0.0):
+        """Returns (target heading, target depth, driver) for one control period; turned and rolled are the
+        observation's own counts of the heading turned and roll since the dance began, roll the IMU's now."""
         a = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
         self._slew_turn(float(a[0]))
         turn = float(np.clip(self.turn_target - turned, -HEADING_CHANGE_DEG, HEADING_CHANGE_DEG))
         target_heading = (heading + turn) % 360
         target_depth = DEPTH_RANGE_M[0] + (float(a[1]) + 1) / 2 * (DEPTH_RANGE_M[1] - DEPTH_RANGE_M[0])
         push = float(a[2])
+        if self.mode == "target":
+            self._slew_roll(push)
+            roll_target, roll_at, rolled_at = self.roll_target, roll, rolled
 
         def driver(r, detections, dt: float):
-            if abs(push) > ROLL_DEAD:
+            if self.mode == "target":
+                now = rolled_at + angle_diff(r.roll, roll_at)   # The observation's count, carried between its updates
+                err, s = roll_target - now, math.sin(math.radians(r.roll))
+                if abs(err) < 20.0:   # Settling on a quarter, not slewing
+                    self.roll_adapt = float(np.clip(self.roll_adapt + ROLL_ADAPT * err * s * dt,
+                                                    -ROLL_ADAPT_MAX, ROLL_ADAPT_MAX))
+                roll = (self.roll_ff + self.roll_adapt) * s + ROLL_P * err - ROLL_D * math.degrees(r.imu.gyro_x)
+            elif abs(push) > ROLL_DEAD:
                 roll = math.copysign((abs(push) - ROLL_DEAD) / (1 - ROLL_DEAD), push)
             else:
                 roll = -LEVEL_P * r.roll - LEVEL_D * math.degrees(r.imu.gyro_x)
@@ -203,13 +250,20 @@ class DanceDriver:
             lo, hi = max(TURN_LIMITS_DEG[0], self.turn_from - 90.0), min(TURN_LIMITS_DEG[1], self.turn_from + 90.0)
             self.turn_target = min(max(self.turn_target, lo), hi)
             return
-        if self.turn_dir < 0:
-            self.turn_target = 90.0 * math.floor((self.turn_target + TURN_COMMIT_DEG) / 90.0)
-        elif self.turn_dir > 0:
-            self.turn_target = 90.0 * math.ceil((self.turn_target - TURN_COMMIT_DEG) / 90.0)
-        else:
-            self.turn_target = 90.0 * round(self.turn_target / 90.0)
+        self.turn_target = snap_quarter(self.turn_target, self.turn_dir)
         self.turn_from = self.turn_target
+
+    def _slew_roll(self, a: float):
+        """The roll action in target mode, as the turn's: + rolls right side down."""
+        if abs(a) > ROLL_DEAD:
+            rate = (abs(a) - ROLL_DEAD) / (1 - ROLL_DEAD) * ROLL_DPS
+            self.roll_dir = math.copysign(1.0, a)
+            self.roll_target += self.roll_dir * rate * self.control_period
+            lo, hi = max(ROLL_LIMITS_DEG[0], self.roll_from - 90.0), min(ROLL_LIMITS_DEG[1], self.roll_from + 90.0)
+            self.roll_target = min(max(self.roll_target, lo), hi)
+            return
+        self.roll_target = snap_quarter(self.roll_target, self.roll_dir)
+        self.roll_from = self.roll_target
 
 
 class DanceJudge:
@@ -270,8 +324,9 @@ class TasksDanceEnv(SubTaskEnv):
             max_seconds = SEGMENT_SECONDS * segment
         super().__init__(detector_mode, control_period, max_seconds, energy_penalty=0.05, time_penalty=0.01,
                          progress_weight=1.0, timeout_penalty=5.0, randomize=randomize)
-        self.builder = DanceObservation()
-        self.dancer = DanceDriver(self.controller, control_period)
+        self.roll_mode = roll_mode()
+        self.builder = DanceObservation(mode=self.roll_mode)
+        self.dancer = DanceDriver(self.controller, control_period, self.roll_mode)
         import gymnasium as gym
         self.observation_space = gym.spaces.Box(-10.0, 10.0, shape=(self.builder.size,), dtype=np.float32)
 
@@ -311,7 +366,7 @@ class TasksDanceEnv(SubTaskEnv):
         deepest, rolled_most = min([0.0] + yaw_done), max([0.0] + roll_done)
         self.start_xy, self.start_heading = (s.x, s.y), self._start_heading
         self.judge = DanceJudge(s, k, turned, rolled)
-        self.dancer.reset(turned)
+        self.dancer.reset(turned, rolled)
         self.builder.reset(turned, deepest, rolled, rolled_most, stop_done=True)   # The start (or last stop) needs no hold
 
     @property
@@ -325,7 +380,8 @@ class TasksDanceEnv(SubTaskEnv):
     # --- Acting ---
     def step(self, action):
         self.target_heading, self.target_depth, driver = self.dancer.act(action, self.readings.heading,
-                                                                         self.builder.turned)
+                                                                         self.builder.turned, self.readings.roll,
+                                                                         self.builder.rolled)
         self.last_action = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
         return self.step_with_driver(driver)
 
@@ -359,7 +415,7 @@ class TasksDanceEnv(SubTaskEnv):
     def _observe(self) -> np.ndarray:
         r = self.readings
         obs = self.builder.update(r.depth, r.depth_rate, r.heading, r.pitch, r.imu.gyro_z, r.roll, r.imu.gyro_x,
-                                  self.turn_target, self.control_period)
+                                  self.turn_target, self.control_period, self.dancer.roll_target)
         return np.clip(obs, self.observation_space.low, self.observation_space.high)
 
     def _episode_info(self) -> dict:

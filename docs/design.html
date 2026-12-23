@@ -431,7 +431,7 @@
 <h3>What it does, and how it's judged</h3>
 <ol>
   <li><strong>Yaw:</strong> a full turn clockwise, stopping at each quarter, then a full turn back counterclockwise: eight stops. A stop counts once the sub is within 5° of it and turning slower than 5°/s for 3 s, measured on the true heading from where the dance began (so errors don't add up from stop to stop, and the magnetometer's offset cancels).</li>
-  <li><strong>Roll:</strong> a full roll right (right side down), then a full roll back left: eight quarters, each counted on reaching it within 15°. There's no hold: past about 60° the side thrusters can't hold the sub there, and on its side or upside down they push it sideways while the buoyant sub rises.</li>
+  <li><strong>Roll:</strong> a full roll right (right side down), then a full roll back left: eight quarters, each counted on reaching it within 15°. There's no hold. At the first thrust estimate (3.56 N) the side thrusters couldn't hold the sub past about 60°; at the measured 7.85 N they give about 3.6 N·m against at most 2.0 N·m of righting, so the MPC's dance pauses about 1 s at each quarter for the judges to see (<a href="#dance-pause">below</a>). The judges still count a quarter on reaching it.</li>
   <li><strong>Level:</strong> the last quarter, level again, held 2 s under 10°/s.</li>
 </ol>
 <p>Judging (<code>DanceJudge</code>) runs every physics step on ground truth, as the judges would see it. The mission env runs the same judge from the moment the runner starts the dance and reports <code>dance_stops</code> (0–16). The dance is extra points: a dance cut short doesn't fail the mission.</p>
@@ -439,7 +439,7 @@
 <ul>
   <li><strong>Turn</strong> slews a turn target, measured from the dance's starting heading. Past ±0.3 it moves at up to 60°/s; inside, it snaps to a quarter: on to the next one if it has moved more than 15° that way, otherwise back. One push moves it at most a quarter. Jitter averages out and holding a stop is easy; turning on is a deliberate push.</li>
   <li><strong>Depth,</strong> 1.0–1.8 m: deep before rolling.</li>
-  <li><strong>Roll:</strong> past ±0.4, open-loop roll effort; inside, a small PD on the IMU's roll holds it level.</li>
+  <li><strong>Roll:</strong> past ±0.4, open-loop roll effort; inside, a small PD on the IMU's roll holds it level. With <code>DANCE_ROLL=target</code> it moves a roll target instead, as the turn moves its target (up to 120°/s, at most a quarter a push, snapping to a quarter on release), held by a PD plus a push against the righting moment that adapts to the moment it meets.</li>
 </ul>
 <p>No surge: exploring with it shook the sub off its stops (see below). The driver also halves the heading gains, as the dance trained.</p>
 <h3>The observation (<code>DanceObservation</code>, 15 per frame, 4 frames)</h3>
@@ -464,7 +464,9 @@
   <li><strong>No copying itself.</strong> With its own last action in the observation, the student copied it, and flew into states it never trained on.</li>
   <li><strong>Commit and stop.</strong> A push past 15° commits to the next quarter (half-strength pushes kept snapping back), and one push moves at most a quarter (pushes ran through stops).</li>
 </ul>
-<p>PPO fine-tuning from the imitated policy (two learning rates, 3M steps) didn't improve it: on 225 fresh starts, 77% and 65% against the imitated policy's 81%. <strong>The dance is <code>tdance_bc8</code></strong>: 81% of 225 dances, 14.3 of 16 stops on average, about 101 s. Failures: about 10% lost (the sub's own count went on past a stop the judges didn't count) and 10% out of time (the 120 s limit).</p>
+<p>PPO fine-tuning from the imitated policy (two learning rates, 3M steps) didn't improve it: on 225 fresh starts, 77% and 65% against the imitated policy's 81%. <strong>The dance is <code>tdance_bc8</code></strong>: 81% of 225 dances, 14.3 of 16 stops on average, about 101 s. Failures: about 10% lost (the sub's own count went on past a stop the judges didn't count) and 10% out of time (the 120 s limit). On the MPC it dances 100% (its yaw holds no longer wobble).</p>
+<h3 id="dance-pause">Pausing at the roll quarters (the MPC's dance)</h3>
+<p>For clarity, not points: the old dance rolled through each quarter. With the roll target (<code>DANCE_ROLL=target</code>, recorded in the run's <code>config.json</code> and read by the mission runner), the teacher pauses until the sub has been within 5° of the quarter and still for 1 s, then pushes on; the observation's "time level" field counts time at the roll target instead. With the PD's push against the righting moment fixed at the nominal guess, stiff varied subs settled 8° short, outside the window, and the teacher danced 33 of 50; adapting that push gave 100 of 100, nominal and varied, about 84 s. Imitated on the MPC (eight rounds, two seeds, about an hour), the student danced 100% by the second round. <strong>The MPC's dance is <code>tdance_roll_bc2</code></strong>: 200/200 fresh dances, 198/200 varied, ~84 s (<code>tdance_bc8</code>: 75 s), 1.1 s still at each quarter; missions 276/300 with it, ~224 s, 295 complete dances (275, ~215 s, with <code>tdance_bc8</code>). The PID keeps <code>tdance_bc8</code>: there the pausing teacher danced only 66%, its yaw stops broken by the PID's wobble.</p>
 
 <h2 id="rewards">Reward weights</h2>
 <p>The reward is the only way to tell a policy what matters, and policies find every loophole: "you get what you ask for". Every weight below either encourages a behavior or closes a loophole a policy found.</p>
