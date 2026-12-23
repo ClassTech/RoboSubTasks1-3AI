@@ -119,6 +119,7 @@ This repo starts from RoboSubQualAI (copied 2026-10-22, fresh history). Everythi
 - [x] Varied physics (tools/varied_physics.sh; SUB_VARY_GAINS=0 keeps PID gains nominal): MPC + original skills 281/300 (nominal 282), PID 277-278 (284), rate skills 253-256 (263-269). The MPC doesn't suffer; only heading at full surge drifts (1.6 deg mean, 4.5 max).
 - [x] MPC yaw priority in the thrusters' ramp (MPC_YAW_PRIORITY, default on): the full-surge "drift" was a surge-step yaw kick, not an offset (worst 4.5 -> 1.1 deg); it was also part of the weave.
 - [x] Gate fine-tuned to hand over straight (--gate-handoff-weight 6, tgate_hand_s84), slalom fine-tuned behind it on the fixed controller (tslalom_yawp_s97): 282/300 (fresh 278, varied 282), swing 0.7 deg (PID 0.9). Preview: 277, stays off. tools/open_items_round.sh.
-- [ ] Rate-command set: ~140 s vs the original skills' ~118 s. Make it the MPC's default set?
+- [x] The final set is the MPC's default (tasks_mission.default_skills(); the PID keeps the original skills): 282/300 without the dance, 140 s; 275/300 with it, 215 s, 295 full dances.
+- [ ] Rate-command set: ~140 s vs the original skills' ~118 s.
 - [ ] Dances lost to the judges while the sub's own count went on (e.g. 2-3 stops counted, the rest flown): a heading stop it counted that they didn't.
 - [ ] Optional: retrain the skills on the halved heading gains (smoother on the real thrust).

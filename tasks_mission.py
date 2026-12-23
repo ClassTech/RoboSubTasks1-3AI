@@ -109,9 +109,14 @@ class TasksMissionEnv(SubTaskEnv):
         return build_tasks_mission()
 
 
-GATE_POLICY = "runs/tgate6_75kg_s28/best_model.zip"
+GATE_POLICY = "runs/tgate6_75kg_s28/best_model.zip"            # Trained on the PID (SetpointController)
 SLALOM_POLICY = "runs/tslalom19_75kg_s31/best_model.zip"
 TURNAROUND_POLICY = "runs/tturn10_75kg_s33/best_model.zip"
+# Trained on the MPC (SUB_CONTROLLER=mpc) with the rate turn command, yaw priority and straight handoffs:
+# 282/300 nominal and varied, 278 on fresh starts (docs/pid_to_mpc.html, "Yaw priority and straight handoffs")
+MPC_GATE_POLICY = "runs/tgate_hand_s84/best_model.zip"
+MPC_SLALOM_POLICY = "runs/tslalom_yawp_s97/best_model.zip"
+MPC_TURNAROUND_POLICY = "runs/tturn_scratch_s62/best_model.zip"
 DANCE_POLICY = "runs/tdance_bc8/best_model.zip"
 DANCE_GIVE_UP_S = 120.0   # The dance's time limit in training
 SETTLE_DEPTH_M, SETTLE_DPS, SETTLE_GIVE_UP_S = 0.1, 0.1, 10.0   # After the dance: back to HOLD_DEPTH_M before the slalom
@@ -119,6 +124,14 @@ OUT, BACK = 1, -1      # The side relative to the side chosen at the gate: the s
 PLAN = [("gate", OUT), ("dance", OUT), ("slalom", OUT), ("turnaround", BACK), ("slalom", BACK), ("gate", BACK)]
 DEPTH_LIMITS = {"gate": (1.25, 1.65), "slalom": (1.0, 1.45), "turnaround": (1.0, 1.45)}   # As each trained
 HOLD_DEPTH_M = 1.3
+
+
+def default_skills() -> dict:
+    """The gate, slalom and turnaround policies for the low-level controller in use (sub_env.make_controller):
+    the MPC's own set when SUB_CONTROLLER is "mpc", else the PID's."""
+    if os.environ.get("SUB_CONTROLLER") == "mpc":
+        return {"gate": MPC_GATE_POLICY, "slalom": MPC_SLALOM_POLICY, "turnaround": MPC_TURNAROUND_POLICY}
+    return {"gate": GATE_POLICY, "slalom": SLALOM_POLICY, "turnaround": TURNAROUND_POLICY}
 
 
 def _turn_mode(policy_path: str) -> str:
@@ -157,9 +170,12 @@ class TasksMissionRunner:
     """
     name = "tasks_mission"
 
-    def __init__(self, gate_path: str = GATE_POLICY, slalom_path: str = SLALOM_POLICY,
-                 turnaround_path: str = TURNAROUND_POLICY, dance_path: Optional[str] = DANCE_POLICY):
-        """dance_path None leaves the dance out."""
+    def __init__(self, gate_path: Optional[str] = None, slalom_path: Optional[str] = None,
+                 turnaround_path: Optional[str] = None, dance_path: Optional[str] = DANCE_POLICY):
+        """A skill path left None is default_skills()'s for the controller in use. dance_path None leaves the dance out."""
+        defaults = default_skills()
+        gate_path, slalom_path, turnaround_path = (gate_path or defaults["gate"], slalom_path or defaults["slalom"],
+                                                   turnaround_path or defaults["turnaround"])
         from done_detector import DoneDetector, detector_path
         from gate_controllers import load_policy
         self.skills, self.rate_mode = {}, {}
