@@ -56,6 +56,14 @@ PREFILTER_S = float(os.environ.get("MPC_PREFILTER_S", "0"))
 # PID turned the sub ~2.3 deg per unit of command over 0.3 s, the MPC 4.2: the same pilot got nearly twice the
 # loop gain. 1 = none. MPC_TURN_GAIN sets it.
 TURN_GAIN = float(os.environ.get("MPC_TURN_GAIN", "1"))
+# Yaw priority in the thrusters' ramp: the sub ramps each thruster's command separately (full range in 0.5 s), so a
+# surge step took all four corner thrusters' ramp and froze their difference, the yaw, for ~0.35 s. On a light,
+# low-drag sub the yaw left over kicked the heading ~4 deg, and the plan, which assumed it could still steer, wound
+# up and swung it back (2026-12). With this on, the corner commands are ramped here first, yaw before the extra sway
+# and surge, so the yaw the plan asks for is what the thrusters do; surge ramps with what is left, nearly all of it.
+# Slewing surge instead fixed the controller tests but slowed the surge the skills had learned (missions 269 -> 237).
+# MPC_YAW_PRIORITY=0 turns it off.
+YAW_PRIORITY = os.environ.get("MPC_YAW_PRIORITY", "1") == "1"
 MIN_DRAG_SPEED = 0.05   # Linearize drag no flatter than at this speed (m/s or rad/s): at rest it is zero
 Z, W, PSI, RATE, H, Y, S, ONE = range(8)   # State indices; ONE carries the constant terms
 N_X, N_U = 8, 3
@@ -72,6 +80,7 @@ class MPCController:
         self.drag_heave, self.drag_yaw = c.heaveDragCoeff, c.angularDragCoeff_Z
         self.buoyancy = c.subVolume * c.waterDensity * c.gravity - c.subMass * c.gravity
         self.rate_max = 1.0 / c.thrusterRampSec
+        self.ramp_sec = c.thrusterRampSec
         self.n = n = round(HORIZON_S / SOLVE_PERIOD_S)
         assert sum(BLOCKS) == n
         # Fixed parts of the plan: which steps' rates each block holds, the weights, the ramp's rows
@@ -94,6 +103,7 @@ class MPCController:
         self.effort = np.zeros(3)     # h, y, s: what the thrusters are commanded now
         self.rates = np.zeros(3)      # The plan's present rates of change
         self.since_solve = math.inf
+        self.corner = None            # YAW_PRIORITY: the corner thrusters' surge, sway and yaw parts as ramped here
 
     # --- The model ---
     def _discrete(self, w0: float, r0: float, roll_rad: float, policy_sway: float):
@@ -208,6 +218,16 @@ class MPCController:
         h = float(np.clip(h, -room, room))
         sw = (sway + s) * COS_45
         su = surge * COS_45
+        if YAW_PRIORITY:
+            if self.corner is None:
+                self.corner = np.array([su, sw, y])   # Wherever the thrusters are, ramp from the first command as before
+            step = dt / self.ramp_sec if self.ramp_sec > 0 else math.inf
+            want = (su, sw, y)
+            for i in (2, 1, 0):                       # Yaw, then sway, then surge: |d su| + |d sw| + |d y| <= step
+                d = float(np.clip(want[i] - self.corner[i], -step, step))
+                self.corner[i] += d
+                step -= abs(d)
+            su, sw, y = (float(v) for v in self.corner)
         c = ThrusterCommands(hfl=su - sw - y, hfr=su + sw + y, hal=su + sw - y, har=su - sw + y,
                              vl=h - roll, vr=h + roll)
         h_max = max(1.0, abs(c.hfl), abs(c.hfr), abs(c.hal), abs(c.har))   # Only if surge and sway alone overflow

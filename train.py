@@ -70,7 +70,9 @@ def env_kwargs(task: str, args, scoring: bool = False) -> dict:
                 **randomize, **recorded}
     if task == "tasks_gate" and not scoring and args.gate_handoffs:
         from tasks_gate_env import TasksGateStarts
-        return {"starts": TasksGateStarts(handoff_share=args.gate_handoffs), **randomize}
+        from tasks_gate_env import TasksGateReward
+        return {"starts": TasksGateStarts(handoff_share=args.gate_handoffs),
+                "reward": TasksGateReward(handoff_weight=args.gate_handoff_weight), **randomize}
     if task == "tasks_dance" and not scoring and (args.stage_starts or args.segment_stops):
         return {"stage_share": args.stage_starts, "segment": args.segment_stops, **randomize}
     if task == "tasks_turnaround" and not scoring and args.scramble_starts:
@@ -310,6 +312,9 @@ def main():
                              "(sub_env.ReversalCost): the weave, not the corrections")
     parser.add_argument("--action-bound-penalty", type=float, default=0.0,
                         help="PPO loss cost per squared amount each action mean is past +-1 (bound_action_means)")
+    parser.add_argument("--gate-handoff-weight", type=float, default=0.0,
+                        help="tasks_gate: after the pass, cost per metre off the passage's center line and per "
+                             "radian off straight through (the slalom's handoff)")
     parser.add_argument("--center-line-weight", type=float, default=RewardConfig.center_line_weight,
                         help="Gate skill: reward weight for distance from the gate's center line")
     args = parser.parse_args()
@@ -322,7 +327,7 @@ def main():
                  target_kl=args.target_kl or None,
                  policy_kwargs=dict(net_arch=[128, 128], log_std_init=args.log_std_init))
     with open(os.path.join(run_dir, "config.json"), "w") as f:
-        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "SUB_SURGE_STEP", "SUB_TURN_STEP", "TURN_MODE",
+        controller = {k: os.environ[k] for k in ("SUB_CONTROLLER", "MPC_PREVIEW", "MPC_YAW_PRIORITY", "SUB_SURGE_STEP", "SUB_TURN_STEP", "TURN_MODE",
                                          "SLALOM_LEAD_SLALOM", "SLALOM_LEAD_GATE", "SLALOM_LEAD_TURNAROUND")
                       if k in os.environ}
         json.dump({**vars(args), "controller": controller, "ppo": hyper}, f, indent=2)

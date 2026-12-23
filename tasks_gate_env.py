@@ -18,6 +18,11 @@ document's reward tables):
   failures   -5 each: collision, wrong passage, missed (crossing the gate line
              outside the opening, or back again after passing), surfaced, timeout
   time       -0.01 per step;  energy  -0.05 per second at full thrust
+  handoff    (off by default) after the pass, handoff_weight x the change in the
+             sideways distance from the passage's center line plus the heading
+             off straight through (rad): the slalom takes over where the gate
+             leaves the sub, and handoffs off-center and turned toward the
+             outer pole led to most of its collisions (2026-12).
 The facing term was added after the first training runs went through crabwise,
 45-90 deg off, with the sideways thrust: with one forward camera the sub then
 can't see the divider it passes, and its square footprint turned 45 deg is 0.65
@@ -76,6 +81,7 @@ class TasksGateReward:
     failure_penalty: float = 5.0
     time_penalty: float = 0.01
     energy_penalty: float = 0.05
+    handoff_weight: float = 0.0     # After the pass: per metre off the center line and per radian off straight
 
 
 class TasksGateEnv(SubTaskEnv):
@@ -158,17 +164,26 @@ class TasksGateEnv(SubTaskEnv):
     def _approach_potential(self) -> float:
         s, rc, gx = self.core.state, self.reward_cfg, self.core.course.info["gate_x"]
         dist = math.hypot(gx - s.x, self.lane_y - s.y)
-        through = 0.0 if self.direction > 0 else 180.0
-        off = abs(math.radians((s.heading - through + 180.0) % 360.0 - 180.0))
+        off = self._heading_off()
         phase = min(max((rc.facing_range_m - dist) / rc.facing_range_m, 0.0), 1.0)
         return -(dist + rc.depth_weight * abs(s.z - TARGET_DEPTH_M)
                  + rc.center_line_weight * abs(s.y - self.lane_y) + rc.facing_weight * phase * off)
 
+    def _heading_off(self) -> float:
+        """Radians off straight through the gate."""
+        through = 0.0 if self.direction > 0 else 180.0
+        return abs(math.radians((self.core.state.heading - through + 180.0) % 360.0 - 180.0))
+
+    def _handoff_dev(self) -> float:
+        return abs(self.core.state.y - self.lane_y) + self._heading_off()
+
     def _potential(self) -> float:
+        rc = self.reward_cfg
         if self.passed:
             if self._at_pass is None:
-                self._at_pass = self._approach_potential()
-            return self._at_pass + self.reward_cfg.gate_bonus + min(max(self._past_gate_m(), 0.0), CLEAR_M)
+                self._at_pass, self._dev_at_pass = self._approach_potential(), self._handoff_dev()
+            handoff = rc.handoff_weight * (self._handoff_dev() - self._dev_at_pass) if rc.handoff_weight else 0.0
+            return self._at_pass + rc.gate_bonus + min(max(self._past_gate_m(), 0.0), CLEAR_M) - handoff
         return self._approach_potential()
 
     def _observe(self) -> np.ndarray:
