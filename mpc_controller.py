@@ -31,7 +31,7 @@ import os
 import numpy as np
 
 from config import SimulationConfig
-from controller import ControllerGains, angle_diff
+from controller import ROLL_HEAVE_DEG, ControllerGains, angle_diff
 from core_types import ThrusterCommands
 
 SOLVE_PERIOD_S = 0.05
@@ -42,6 +42,11 @@ COS_45 = 0.7071
 Q = dict(z=200.0, w=20.0, psi=50.0, r=2.0, h=0.0, y=0.5, s=5.0)
 R_RATE = 0.05
 TERMINAL_SCALE = 5.0
+# Rolled past ROLL_HEAVE_DEG, the plan also pays for the sideways (world-horizontal) push of its own heave and extra
+# sway, 2F (h sin roll + s cos roll): weighted only by depth, it lifted with the vertical pair partway round and pushed
+# the sub sideways, 1.5 m over the two-roll dance (all in one direction), enough to put it in the wrong slalom lane.
+# The PID's split (controller.py) cancels that push by construction. Level, nothing changes.
+Q_LATERAL = 50.0
 # Preview: plan toward where the slewed targets are going. Off by default: the skills move the heading target every
 # 0.1 s, relative to the present heading, so planning toward it turned harder than the PID and they weaved into the
 # poles (learned mission 196/300 vs 282 on the PID; 280 with preview off). MPC_PREVIEW=1 turns it on.
@@ -146,6 +151,12 @@ class MPCController:
         dev = base - self._ref_template(z_ref, psi_ref)
         hess = (su * self._q[:, None]).T @ su + self._r
         grad = su.T @ (self._q * dev)
+        if abs(math.degrees(roll_rad)) > ROLL_HEAVE_DEG:   # The sideways push of the plan's own heave and extra sway
+            sn, cr = math.sin(roll_rad), math.cos(roll_rad)
+            lat_su = sn * su[H::N_X] + cr * su[S::N_X]
+            lat_0 = sn * base[H::N_X] + cr * base[S::N_X]
+            hess = hess + Q_LATERAL * lat_su.T @ lat_su
+            grad = grad + Q_LATERAL * lat_su.T @ lat_0
         # Limits, at every predicted step: the vertical pair's room after roll, and each corner thruster.
         # Each is relaxed to include where the effort is now (zero rates are always allowed): the ramp may
         # make a limit unreachable at first (surge jumped), and the mixer scales an overflow back anyway.

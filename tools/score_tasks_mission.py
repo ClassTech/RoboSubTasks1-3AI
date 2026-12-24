@@ -32,7 +32,7 @@ def fly(job):
             if term or trunc:
                 break
         out.append((seed, next(k for k in env.OUTCOMES if info[k]), info["time_s"], runner.state_name(),
-                    info["dance_stops"]))
+                    info["dance_stops"], info["dance_style"], len(runner.dance_stages)))
     return out
 
 
@@ -68,9 +68,10 @@ def main():
     times = [r[2] for r in results if r[1] == "is_success"]
     if times:
         print(f"time to success: median {statistics.median(times):.0f} s")
-    stops = [r[4] for r in results]
-    print(f"dance: {sum(s == 16 for s in stops)}/{n} danced in full, mean {statistics.mean(stops):.1f} of 16 stops")
-    for seed, outcome, _, step, _ in results:
+    stops, full = [r[4] for r in results], results[0][6]
+    print(f"dance: {sum(s == full for s in stops)}/{n} danced in full, mean {statistics.mean(stops):.1f} of {full} stops; "
+          f"2026 style points: mean {statistics.mean(r[5] for r in results):.0f}")
+    for seed, outcome, _, step, *_ in results:
         if outcome != "is_success":
             print(f"  {seed}: {outcome} during {step}")
 

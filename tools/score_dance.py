@@ -39,7 +39,8 @@ def fly(job):
             obs, _, term, trunc, info = env.step(act)
             if term or trunc:
                 break
-        out.append((seed, next(k for k in env.OUTCOMES if info[k]), env.stage, info["time_s"]))
+        out.append((seed, next(k for k in env.OUTCOMES if info[k]), env.stage, info["time_s"], info["style"],
+                    len(env.stages)))
     return out
 
 
@@ -62,7 +63,8 @@ def main():
     times = [r[3] for r in results if r[1] == "is_success"]
     print(f"{args.who} on {args.controller}{' (varied)' if args.randomize else ''}: {ok}/{n} ({100 * ok / n:.0f}%) "
           + ", ".join(f"{k} {v}" for k, v in counts.items() if k != "is_success")
-          + f"; stops {statistics.mean(r[2] for r in results):.1f} of 16"
+          + f"; stops {statistics.mean(r[2] for r in results):.1f} of {results[0][5]}"
+          + f"; 2026 style points {statistics.mean(r[4] for r in results):.0f}"
           + (f"; median {statistics.median(times):.0f} s" if times else ""))
 
 

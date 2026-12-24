@@ -116,6 +116,7 @@
     <li><a href="#varied">Varied physics</a></li>
     <li><a href="#final">Yaw priority and straight handoffs</a></li>
     <li><a href="#pause">A dance that pauses</a></li>
+    <li><a href="#roll2">Two rolls for the 2026 style points</a></li>
     <li><a href="#lessons">Lessons</a></li>
     <li><a href="#engineering">Engineering notes</a></li>
     <li><a href="#next">What's next</a></li>
@@ -332,7 +333,21 @@
     <tr><td>Pausing 1 s at each roll quarter (<code>tdance_roll_bc2</code>)</td><td class="num">200/200 · 198/200</td><td class="num">84 s</td><td class="num">276</td><td class="num">295</td><td class="num">224 s</td></tr>
   </tbody>
 </table></div>
-<p>The pauses cost 9 s and nothing else, and the pausing dance is the MPC's default. On the PID the pausing teacher danced only 66%, its 3 s yaw stops broken by the PID's wobble, so the PID keeps the old dance. A design note had said the roll couldn't be held; it was true when written, at the old thrust, and nobody had checked it since.</p>
+<p>The pauses cost 9 s and nothing else, and the pausing dance became the MPC's default (until the next section). On the PID the pausing teacher danced only 66%, its 3 s yaw stops broken by the PID's wobble, so the PID keeps the old dance. A design note had said the roll couldn't be held; it was true when written, at the old thrust, and nobody had checked it since.</p>
+
+<h2 id="roll2">Two rolls for the 2026 style points</h2>
+<p>The 2026 handbook scores style at the gate by orientation changes: +100 for each 90° of yaw, +200 for each 90° of roll or pitch, at most eight counted, and returning to the orientation just left counts nothing. By that reading the old dance's first eight changes, mostly yaw quarters, are worth about 900. Eight roll quarters are worth 1,600, the most there is; pitch would pay the same, but this sub can't control it. So the new dance is two full rolls to the right, still pausing about 1 s at each quarter, and no yaw. The dance environment now takes a plan (<code>DANCE_PLAN=roll2</code>, saved with the policy) and scores style the 2026 way beside the old stop count.</p>
+<p>The teacher danced it in 25 s, 50 of 50 on varied physics, and the imitated student danced every test dance from its first round. But in missions it lost ground: 266 of 300, most of the losses a wrong lane in the slalom just after the dance. Two rolls the same way left the sub 1.5 m to the side on average (2.1 m at worst). The cause was the MPC's depth plan. Rolled, the "vertical" thrusters push partly sideways, and the plan used them freely to hold depth, putting 23–25 N·s of sideways impulse into each dance. The PID cancels that push by design. The old dance rolled back the way it came, so its drift mostly undid itself, and nobody had noticed.</p>
+<p>The fix is a cost in the MPC's plan on the world-sideways part of its heave and sway, applied only when the sub is rolled past 20°, so level flight is exactly as before. Drift fell to 0.09 m on average (0.72 m at worst), and the pausing dance's drift also fell, from 0.6 m to 0.02 m.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Dance on the MPC</th><th class="num">2026 style points</th><th class="num">Dance alone, nominal · varied</th><th class="num">Dance time</th><th class="num">Missions /300</th><th class="num">Median mission</th></tr></thead>
+  <tbody>
+    <tr><td>Pausing classic (<code>tdance_roll_bc2</code>)</td><td class="num">900</td><td class="num">200/200 · 198/200</td><td class="num">84 s</td><td class="num">276</td><td class="num">224 s</td></tr>
+    <tr><td>Two rolls, before the fix</td><td class="num">1,600</td><td class="num">200/200 · 200/200</td><td class="num">24 s</td><td class="num">266</td><td class="num">—</td></tr>
+    <tr><td>Two rolls (<code>tdance_roll2_bc1</code>)</td><td class="num">1,600 (mean 1,573 in missions)</td><td class="num">200/200 · 200/200</td><td class="num">24 s</td><td class="num">283</td><td class="num">164 s</td></tr>
+  </tbody>
+</table></div>
+<p>With the two-roll dance the missions succeed as often as without any dance (282), 295 of the 300 dances score the full 1,600, and the mission is a minute shorter, worth about 100 more points of time bonus. The 17 failures are 7 at the gate, 7 in the slalom on the way back and 3 on the way out. It is the MPC's default dance; the PID keeps <code>tdance_bc8</code>. The scoring is our reading of the handbook ("8x max", "returning to the last previous orientation won't count"); if the judges read it differently, the numbers change.</p>
 
 <h2 id="lessons">Lessons</h2>
 <div class="lessons">
@@ -356,7 +371,8 @@
   <li><strong>The turn mode travels with the policy.</strong> <code>TURN_MODE=rate</code> at training time is saved in the run's <code>config.json</code>, and <code>TasksMissionRunner</code> sets each skill's mode as it hands over, clearing the held target. Old and new skills mix in one mission. The new skills are <code>tgate_scratch_s81</code>, <code>tslalom_rate_ft_s93</code> and <code>tturn_scratch_s62</code> (best models); the scripts are <code>tools/scratch_gate.sh</code>, <code>scratch_skills.sh</code> and <code>rate_slalom*.sh</code>.</li>
   <li><strong>Also off by default.</strong> <code>--yaw-reversal-penalty</code>; the bearing filter and latency compensation (<code>BEARING_KALMAN_SIGMA</code>, <code>BEARING_LATENCY=1</code>); and the scripted mission through the low-level controller (<code>SCRIPTED_VIA_CONTROLLER=1</code>, where its tasks report heading and depth targets instead of thruster efforts).</li>
   <li><strong>Yaw priority is on by default</strong> (<code>MPC_YAW_PRIORITY=0</code> turns it off), unlike the other options: it is a correction to the controller, not an experiment. The gate's handoff cost is <code>--gate-handoff-weight</code> (off by default). The final skills are <code>tgate_hand_s84</code>, <code>tslalom_yawp_s97</code> and <code>tturn_scratch_s62</code> (best models), the mission runner's defaults on the MPC (<code>tasks_mission.default_skills()</code>); <code>tools/open_items_round.sh</code> chains the gate fine-tune, the slalom fine-tune behind the best gate and the preview scores, and <code>tools/varied_physics.sh</code> scores varied physics.</li>
-  <li><strong>The dance's roll mode travels with the policy too.</strong> <code>DANCE_ROLL=target</code> at imitation time is saved in the run's <code>config.json</code> and the mission runner reads it; the mission's defaults come from <code>tasks_mission.default_skills()</code>, now including the dance (<code>tdance_roll_bc2</code> on the MPC, <code>tdance_bc8</code> on the PID).</li>
+  <li><strong>The dance's roll mode travels with the policy too.</strong> <code>DANCE_ROLL=target</code> at imitation time is saved in the run's <code>config.json</code> and the mission runner reads it; the mission's defaults come from <code>tasks_mission.default_skills()</code>, now including the dance (<code>tdance_roll2_bc1</code> on the MPC, <code>tdance_bc8</code> on the PID). So does the dance's plan (<code>DANCE_PLAN</code>: <code>classic</code> or <code>roll2</code>).</li>
+  <li><strong>The MPC's sideways cost</strong> (<code>Q_LATERAL</code> in <code>mpc_controller.py</code>) applies only past 20° of roll, so it changes nothing in level flight.</li>
   <li><strong>Long runs outlive the session.</strong> A 9-hour slalom run stopped halfway when the session running it ended. It resumed from its last checkpoint at the learning rate the schedule had reached, and later runs start in their own process session.</li>
 </ul>
 

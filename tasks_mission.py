@@ -56,7 +56,7 @@ def build_tasks_mission(depth: float = MISSION_DEPTH) -> List:
 class TasksMissionEnv(SubTaskEnv):
     COURSE = "tasks"
     OUTCOMES = ("is_success", "collision", "missed", "wrong_lane", "wrong_course", "surfaced", "timeout")
-    EXTRA_INFO = ("route_done", "dance_stops")   # Fraction of the eight gate and set passes completed; dance stops
+    EXTRA_INFO = ("route_done", "dance_stops", "dance_style")   # Fraction of the eight gate and set passes completed; dance stops
     ACTION_DIM = 4
 
     def __init__(self, detector_mode: str = "noisy", max_seconds: float = 600.0, randomize: bool = False):
@@ -67,12 +67,12 @@ class TasksMissionEnv(SubTaskEnv):
 
     def _on_reset(self):
         self.done, self.lane, self._passes_seen = 0, None, 0
-        self.dance_judge, self.dance_stops = None, 0
+        self.dance_judge, self.dance_stops, self.dance_style = None, 0, 0
 
-    def start_dance(self):
+    def start_dance(self, stages=None):
         """The runner starts the dance: the judges count its stops from the heading the sub has now."""
-        from tasks_dance_env import DanceJudge
-        self.dance_judge = DanceJudge(self.core.state)
+        from tasks_dance_env import STAGES, DanceJudge
+        self.dance_judge = DanceJudge(self.core.state, stages=stages or STAGES)
 
     def end_dance(self):
         self.dance_judge = None
@@ -81,6 +81,7 @@ class TasksMissionEnv(SubTaskEnv):
         if self.dance_judge:
             self.dance_judge.update(self.core.state, self.core.config.physicsDt)
             self.dance_stops = self.dance_judge.stage
+            self.dance_style = self.dance_judge.style.points   # RoboSub 2026's style points
         new = self.core.passes[self._passes_seen:]
         self._passes_seen = len(self.core.passes)
         for p in new:
@@ -103,7 +104,7 @@ class TasksMissionEnv(SubTaskEnv):
         return 0.0
 
     def _episode_info(self) -> dict:
-        return {"route_done": self.done / len(ROUTE), "dance_stops": self.dance_stops}
+        return {"route_done": self.done / len(ROUTE), "dance_stops": self.dance_stops, "dance_style": self.dance_style}
 
     def scripted_mission(self) -> List:
         return build_tasks_mission()
@@ -118,9 +119,10 @@ MPC_GATE_POLICY = "runs/tgate_hand_s84/best_model.zip"
 MPC_SLALOM_POLICY = "runs/tslalom_yawp_s97/best_model.zip"
 MPC_TURNAROUND_POLICY = "runs/tturn_scratch_s62/best_model.zip"
 DANCE_POLICY = "runs/tdance_bc8/best_model.zip"
-# Pauses ~1 s at each quarter of the roll, for the judges to see (DANCE_ROLL=target, tasks_dance_env.py): on the MPC
-# 200/200 dances nominal, 198 varied, 84 s (tdance_bc8 75 s); missions 276/300 with it (275 with tdance_bc8)
-MPC_DANCE_POLICY = "runs/tdance_roll_bc2/best_model.zip"
+# Two full rolls right, pausing ~1 s at each quarter (DANCE_PLAN=roll2, DANCE_ROLL=target, tasks_dance_env.py): the
+# most RoboSub 2026's style scoring allows, 1600 points. On the MPC 200/200 dances nominal and varied, 24 s; missions
+# 283/300 with it, 164 s (tdance_roll_bc2, the classic dance with roll pauses: 276, 224 s; tdance_bc8 275, 215 s)
+MPC_DANCE_POLICY = "runs/tdance_roll2_bc1/best_model.zip"
 DANCE_GIVE_UP_S = 120.0   # The dance's time limit in training
 SETTLE_DEPTH_M, SETTLE_DPS, SETTLE_GIVE_UP_S = 0.1, 0.1, 10.0   # After the dance: back to HOLD_DEPTH_M before the slalom
 OUT, BACK = 1, -1      # The side relative to the side chosen at the gate: the same, or (coming back) the other
@@ -198,6 +200,8 @@ class TasksMissionRunner:
         self.plan = PLAN if dance_path else [step for step in PLAN if step[0] != "dance"]
         self.dance_policy = load_policy(dance_path) if dance_path else None
         self.dance_roll = _recorded(dance_path, "DANCE_ROLL", "push") if dance_path else "push"   # tasks_dance_env
+        from tasks_dance_env import PLANS
+        self.dance_stages = PLANS[_recorded(dance_path, "DANCE_PLAN", "classic") if dance_path else "classic"]
         self.last_action = None
 
     def reset(self, env):
@@ -206,7 +210,7 @@ class TasksMissionRunner:
         from tasks_dance_env import DanceDriver, DanceObservation
         self.builders = {"gate": TasksObservationBuilder(cam, "gate"), "slalom": TasksObservationBuilder(cam, "slalom")}
         self.dance_obs = DanceObservation(mode=self.dance_roll)
-        self.dancer = DanceDriver(env.controller, env.control_period, self.dance_roll)
+        self.dancer = DanceDriver(env.controller, env.control_period, self.dance_roll, stages=self.dance_stages)
         self.normal_gains = None
         self.side = None                 # +1 left / -1 right, relative to the sub going out
         self.step_index = -1
@@ -290,7 +294,7 @@ class TasksMissionRunner:
     def _start_dance(self, env):
         from dataclasses import replace
         from tasks_dance_env import HEADING_GAIN_SCALE
-        env.start_dance()
+        env.start_dance(self.dance_stages)
         self.dance_obs.reset(stop_done=True)   # The start needs no hold
         self.dancer.reset()
         self.dance_start, self.dance_heading, self.settle_start = env.time, env.readings.heading, None
@@ -302,9 +306,10 @@ class TasksMissionRunner:
         """Back level after the full roll back, held as the last stop's hold plus a margin; or out of time."""
         from tasks_dance_env import LEVEL_HOLD_S, ROLL_PASS_DEG
         o = self.dance_obs
-        level_again = o.rolled_most > 360.0 - ROLL_PASS_DEG and o.level >= LEVEL_HOLD_S + 0.5
-        if self.dance_roll == "target":   # Its level counts time at any quarter: only the last one, back at 0, ends it
-            level_again = level_again and abs(o.rolled) < ROLL_PASS_DEG
+        last, most = self.dance_stages[-1][1], max(a for axis, a in self.dance_stages if axis == "roll")
+        level_again = o.rolled_most > most - ROLL_PASS_DEG and o.level >= LEVEL_HOLD_S + 0.5
+        if self.dance_roll == "target":   # Its level counts time at any quarter: only the last one ends it
+            level_again = level_again and abs(o.rolled - last) < ROLL_PASS_DEG
         return level_again or env.time - self.dance_start >= DANCE_GIVE_UP_S
 
     def _dance_step(self, env):

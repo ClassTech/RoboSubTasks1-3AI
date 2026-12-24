@@ -197,6 +197,14 @@ header p .repo { font: 600 0.95rem/1 var(--mono); }
         <p class="stat">This run (seed 10001): <b>success, 222 s, 16 of 16 stops</b><br>Dance alone: <b>200/200</b>, <b>198/200</b> with the physics varied, ~84 s<br>300 test starts with the dance: <b>276</b>, typically ~224 s, 295 complete dances (rolling straight through: 275, ~215 s)</p>
       </div>
     </article>
+    <article class="run">
+      <video src="learned_roll2.mp4" poster="learned_roll2.jpg" controls muted playsinline preload="metadata"></video>
+      <div class="text">
+        <h3>A dance for the 2026 rules</h3>
+        <p>In 2026 the judges score style by orientation changes: 100 points for each quarter turn of yaw, 200 for each quarter of roll, eight at most. So the sub now rolls twice over to the right, still pausing at each quarter, for the most there is: 1,600 points, against about 900 for the old dance. At first the missions got worse. Rolled on its side, the MPC used the vertical thrusters to hold depth, and they pushed the sub sideways, 1.5 m by the end of the dance. A cost on that sideways push while rolled brought it under 0.1 m without changing level flight.</p>
+        <p class="stat">This run (seed 10002): <b>success, 164 s, 1,600 style points</b><br>Dance alone: <b>200/200</b>, also with the physics varied, ~24 s<br>300 test starts with the dance: <b>283</b>, typically ~164 s, 295 full-score dances (the pausing dance above: 276, ~224 s)</p>
+      </div>
+    </article>
     <p class="note">An MPC can also plan toward where the targets are heading. That made the old skills weave into the poles, because they change their targets ten times a second. With the new skills it neither helps nor hurts much, so that option is off. The full story is in the repo, in <a href="https://github.com/ClassTech/RoboSubTasks1-3AI/blob/main/docs/pid_to_mpc.html">docs/pid_to_mpc.html</a>.</p>
   </section>
 
@@ -206,7 +214,7 @@ header p .repo { font: 600 0.95rem/1 var(--mono); }
       <div style="display:grid;gap:0.75rem">
         <div class="big">≈ 140 h<small>on one desktop</small></div>
         <p>The training ran on a single 10-core Intel i9-10910 iMac, with no GPU. Each training run drove 9 simulators in parallel, and usually two runs shared the machine. That keeps all its cores busy for about 140 hours, or roughly <b>1,400 core-hours</b>.</p>
-        <p class="note">This is an estimate from the training logs of the PPO runs still on disk (about 285 run-hours, two runs usually sharing the machine) plus about 4 hours of dance imitation. About half of it is the MPC work in December: fine-tunes, then the skills trained from scratch. It leaves out the done detectors and the scoring, which took minutes each. Most of the time went to experiments. The chain of runs behind the PID policies took about 25 hours, including the fine-tuning for the 7.5 kg sub; the new MPC skills took about 23 run-hours from scratch and about 16 more of fine-tuning.</p>
+        <p class="note">This is an estimate from the training logs of the PPO runs still on disk (about 285 run-hours, two runs usually sharing the machine) plus about 4.5 hours of dance imitation. About half of it is the MPC work in December: fine-tunes, then the skills trained from scratch. It leaves out the done detectors and the scoring, which took minutes each. Most of the time went to experiments. The chain of runs behind the PID policies took about 25 hours, including the fine-tuning for the 7.5 kg sub; the new MPC skills took about 23 run-hours from scratch and about 16 more of fine-tuning.</p>
       </div>
       <div class="bars" aria-label="Run-hours by skill">
         <p class="stat" style="margin-bottom:0.25rem">Run-hours by skill, all experiments</p>
@@ -214,8 +222,8 @@ header p .repo { font: 600 0.95rem/1 var(--mono); }
         <div class="bar"><span>Slalom</span><div class="track"><div class="fill" style="width:100%"></div></div><span class="h">126 h</span></div>
         <div class="bar"><span>Turnaround</span><div class="track"><div class="fill" style="width:75%"></div></div><span class="h">94 h</span></div>
         <div class="bar"><span>Dance (PPO)</span><div class="track"><div class="fill dance" style="width:22%"></div></div><span class="h">28 h</span></div>
-        <div class="bar"><span>Dance (imitation)</span><div class="track"><div class="fill dance" style="width:3%"></div></div><span class="h">4 h</span></div>
-        <p class="note">PPO alone never learned the dance well. Eight short rounds of imitating a hand-written controller did, in about 2 hours, and the pausing version in about 2 more.</p>
+        <div class="bar"><span>Dance (imitation)</span><div class="track"><div class="fill dance" style="width:4%"></div></div><span class="h">4.5 h</span></div>
+        <p class="note">PPO alone never learned the dance well. Eight short rounds of imitating a hand-written controller did, in about 2 hours, the pausing version in about 2 more, and the two-roll version in half an hour.</p>
       </div>
     </div>
   </section>

@@ -96,6 +96,23 @@ from sub_env import HEADING_CHANGE_DEG, SubTaskEnv
 YAW_STOPS = [-90.0, -180.0, -270.0, -360.0, -270.0, -180.0, -90.0, 0.0]   # Clockwise is negative (heading grows left)
 ROLL_STOPS = [90.0, 180.0, 270.0, 360.0, 270.0, 180.0, 90.0, 0.0]          # Right side down is positive
 STAGES = [("yaw", a) for a in YAW_STOPS] + [("roll", a) for a in ROLL_STOPS]
+# DANCE_PLAN (recorded in the dance run's config.json, read per policy by the mission):
+#   classic  RoboSim's: the yaw turn and back, the roll and back (STAGES)
+#   roll2    two full rolls right, a stop at each quarter: RoboSub 2026's style scoring gives +200 per 90 deg of
+#            roll or pitch (+100 for yaw), at most 8 changes, and none for returning to the orientation just left,
+#            so 8 roll quarters one way is the most there is (1600); this sub can't control pitch
+PLANS = {"classic": STAGES, "roll2": [("roll", 90.0 * i) for i in range(1, 9)]}
+STYLE_POINTS, STYLE_MAX = {"yaw": 100, "roll": 200}, 8   # RoboSub 2026 handbook, 4.2.1
+
+
+def dance_plan() -> str:
+    import os
+    return os.environ.get("DANCE_PLAN", "classic")
+
+
+def roll_limits(stages) -> tuple:
+    rolls = [a for axis, a in stages if axis == "roll"]
+    return (min([0.0] + rolls), max([0.0] + rolls))
 STOP_DEG = 5.0
 STILL_DPS = 5.0
 HOLD_S = 3.0
@@ -119,7 +136,6 @@ LEVEL_P, LEVEL_D = 1 / 40.0, 1 / 200.0   # Roll effort per deg, per deg/s
 # (on its side the corner thrusters hold depth: controller.py). The teacher pauses ROLL_PAUSE_S at each quarter,
 # for the judges to see; they still count a quarter on reaching it. Default "push": the open-loop roll above.
 ROLL_DPS = 120.0
-ROLL_LIMITS_DEG = (0.0, 360.0)
 ROLL_P, ROLL_D = 1 / 30.0, 1 / 150.0    # Roll effort per deg off the target, per deg/s
 ROLL_PAUSE_S = 1.0
 ROLL_ADAPT, ROLL_ADAPT_MAX = 0.04, 0.6   # The push against the righting moment adapts: effort per sin(roll), per deg s
@@ -196,12 +212,13 @@ class DanceObservation:
 
 class DanceDriver:
     """The dance's actions as setpoints and thruster commands, for its env and for the mission."""
-    def __init__(self, controller, control_period: float, mode: str = "push", config=None):
+    def __init__(self, controller, control_period: float, mode: str = "push", config=None, stages=STAGES):
         """mode: "push" (open-loop roll) or "target" (DANCE_ROLL). config: the nominal SimulationConfig, for
         the feedforward against the righting moment."""
         from config import SimulationConfig
         c = config or SimulationConfig()
         self.controller, self.control_period, self.mode = controller, control_period, mode
+        self.roll_limits = roll_limits(stages)
         self.roll_ff = c.rollRightingMoment / (2 * c.thrusterMaxForce * c.thrusterArm)   # Effort per sin(roll)
         self.reset()
 
@@ -259,26 +276,48 @@ class DanceDriver:
             rate = (abs(a) - ROLL_DEAD) / (1 - ROLL_DEAD) * ROLL_DPS
             self.roll_dir = math.copysign(1.0, a)
             self.roll_target += self.roll_dir * rate * self.control_period
-            lo, hi = max(ROLL_LIMITS_DEG[0], self.roll_from - 90.0), min(ROLL_LIMITS_DEG[1], self.roll_from + 90.0)
+            lo, hi = max(self.roll_limits[0], self.roll_from - 90.0), min(self.roll_limits[1], self.roll_from + 90.0)
             self.roll_target = min(max(self.roll_target, lo), hi)
             return
         self.roll_target = snap_quarter(self.roll_target, self.roll_dir)
         self.roll_from = self.roll_target
 
 
+class StyleScore:
+    """RoboSub 2026's style points, as read from the handbook: each 90 deg change of orientation scores
+    STYLE_POINTS for its axis, except a return to the orientation just left; at most STYLE_MAX changes count.
+    A quarter is reached within ROLL_PASS_DEG of it."""
+    def __init__(self, turned: float = 0.0, rolled: float = 0.0):
+        self.quarter = {"yaw": round(turned / 90.0), "roll": round(rolled / 90.0)}
+        self.previous = dict(self.quarter)
+        self.points, self.changes = 0, 0
+
+    def update(self, turned: float, rolled: float):
+        for axis, angle in (("yaw", turned), ("roll", rolled)):
+            m = round(angle / 90.0)
+            if m == self.quarter[axis] or abs(angle - 90.0 * m) > ROLL_PASS_DEG:
+                continue
+            if m != self.previous[axis] and self.changes < STYLE_MAX:
+                self.points += STYLE_POINTS[axis]
+                self.changes += 1
+            self.previous[axis], self.quarter[axis] = self.quarter[axis], m
+
+
 class DanceJudge:
     """The judges' count of the dance's stops, on the true heading and roll, every physics step."""
-    def __init__(self, state, stage: int = 0, turned: float = 0.0, rolled: float = 0.0):
+    def __init__(self, state, stage: int = 0, turned: float = 0.0, rolled: float = 0.0, stages=STAGES):
+        self.stages = stages
         self.true_turned, self._last_true = turned, state.heading
         self.true_rolled, self._last_roll = rolled, state.roll
         self.stage, self.held = stage, 0.0
+        self.style = StyleScore(turned, rolled)
 
     @property
     def done(self) -> bool:
-        return self.stage >= len(STAGES)
+        return self.stage >= len(self.stages)
 
     def err_deg(self) -> float:
-        axis, angle = STAGES[min(self.stage, len(STAGES) - 1)]
+        axis, angle = self.stages[min(self.stage, len(self.stages) - 1)]
         return (self.true_turned if axis == "yaw" else self.true_rolled) - angle
 
     def update(self, s, dt: float) -> Optional[str]:
@@ -286,13 +325,14 @@ class DanceJudge:
         self.true_turned += angle_diff(s.heading, self._last_true)
         self.true_rolled += angle_diff(s.roll, self._last_roll)
         self._last_true, self._last_roll = s.heading, s.roll
+        self.style.update(self.true_turned, self.true_rolled)
         if self.done:
             return None
         err = self.err_deg()
         if abs(err) > 180.0:
             return "lost"
-        axis, _ = STAGES[self.stage]
-        if axis == "roll" and self.stage < len(STAGES) - 1:
+        axis, _ = self.stages[self.stage]
+        if axis == "roll" and self.stage < len(self.stages) - 1:
             if abs(err) < ROLL_PASS_DEG:
                 self.stage, self.held = self.stage + 1, 0.0
             return None
@@ -311,7 +351,7 @@ class DanceJudge:
 class TasksDanceEnv(SubTaskEnv):
     COURSE = "tasks"
     OUTCOMES = ("is_success", "collision", "lost", "surfaced", "timeout")
-    EXTRA_INFO = ("stops",)
+    EXTRA_INFO = ("stops", "style")
     ACTION_DIM = 3   # No surge: exploring it shook the sub off its stops (hand controller 95% -> 50%)
     RIGHTING_SCALE = (0.5, 1.5)   # Training: the roll righting moment is a guess, so vary it widely
 
@@ -324,9 +364,10 @@ class TasksDanceEnv(SubTaskEnv):
             max_seconds = SEGMENT_SECONDS * segment
         super().__init__(detector_mode, control_period, max_seconds, energy_penalty=0.05, time_penalty=0.01,
                          progress_weight=1.0, timeout_penalty=5.0, randomize=randomize)
-        self.roll_mode = roll_mode()
+        self.roll_mode, self.plan = roll_mode(), dance_plan()
+        self.stages = PLANS[self.plan]
         self.builder = DanceObservation(mode=self.roll_mode)
-        self.dancer = DanceDriver(self.controller, control_period, self.roll_mode)
+        self.dancer = DanceDriver(self.controller, control_period, self.roll_mode, stages=self.stages)
         import gymnasium as gym
         self.observation_space = gym.spaces.Box(-10.0, 10.0, shape=(self.builder.size,), dtype=np.float32)
 
@@ -339,15 +380,13 @@ class TasksDanceEnv(SubTaskEnv):
         speed = rng.uniform(0.0, 0.3)
         s.velocity_x, s.velocity_y = speed * math.cos(math.radians(s.heading)), speed * math.sin(math.radians(s.heading))
         if self.segment:
-            self._start_stage = rng.randint(0, len(STAGES) - 1)
+            self._start_stage = rng.randint(0, len(self.stages) - 1)
         else:
-            self._start_stage = rng.randint(1, len(STAGES) - 1) if rng.random() < self.stage_share else 0
+            self._start_stage = rng.randint(1, len(self.stages) - 1) if rng.random() < self.stage_share else 0
         self._start_heading = s.heading
-        k = self._start_stage
-        if 0 < k <= len(YAW_STOPS):
-            s.heading = (s.heading + YAW_STOPS[k - 1]) % 360
-        elif k > len(YAW_STOPS):
-            s.roll = (ROLL_STOPS[k - 1 - len(YAW_STOPS)] + 180.0) % 360 - 180.0
+        turned, rolled = self._done_so_far()[:2]
+        s.heading = (s.heading + turned) % 360
+        s.roll = (rolled + 180.0) % 360 - 180.0
         if self.randomize:
             self.core.config.rollRightingMoment *= rng.uniform(*self.RIGHTING_SCALE)
 
@@ -357,15 +396,21 @@ class TasksDanceEnv(SubTaskEnv):
         g.heading_p *= HEADING_GAIN_SCALE
         g.yaw_d *= HEADING_GAIN_SCALE
 
+    def _done_so_far(self):
+        """(turned, rolled, deepest, rolled_most) as the stops before the start stage left them."""
+        done = self.stages[:self._start_stage]
+        yaw = [a for axis, a in done if axis == "yaw"]
+        roll = [a for axis, a in done if axis == "roll"]
+        in_roll = bool(done) and done[-1][0] == "roll"
+        turned = 0.0 if in_roll or not yaw else yaw[-1]   # The yaw part ends back at 0 before the roll
+        return turned, (roll[-1] if roll else 0.0), min([0.0] + yaw), max([0.0] + roll)
+
     def _on_reset(self):
         s = self.core.state
-        k, n = self._start_stage, len(YAW_STOPS)
-        yaw_done, roll_done = YAW_STOPS[:min(k, n)], ROLL_STOPS[:max(0, k - n)]
-        turned = yaw_done[-1] if 0 < k <= n else 0.0
-        rolled = roll_done[-1] if roll_done else 0.0
-        deepest, rolled_most = min([0.0] + yaw_done), max([0.0] + roll_done)
+        k = self._start_stage
+        turned, rolled, deepest, rolled_most = self._done_so_far()
         self.start_xy, self.start_heading = (s.x, s.y), self._start_heading
-        self.judge = DanceJudge(s, k, turned, rolled)
+        self.judge = DanceJudge(s, k, turned, rolled, self.stages)
         self.dancer.reset(turned, rolled)
         self.builder.reset(turned, deepest, rolled, rolled_most, stop_done=True)   # The start (or last stop) needs no hold
 
@@ -394,7 +439,7 @@ class TasksDanceEnv(SubTaskEnv):
 
     def _complete(self) -> bool:
         if self.segment:
-            return self.stage >= min(len(STAGES), self._start_stage + self.segment)
+            return self.stage >= min(len(self.stages), self._start_stage + self.segment)
         return self.done_label()
 
     def _terminal_reward(self, outcome: str) -> float:
@@ -403,10 +448,10 @@ class TasksDanceEnv(SubTaskEnv):
     def _potential(self) -> float:
         s = self.core.state
         drift = math.hypot(s.x - self.start_xy[0], s.y - self.start_xy[1])
-        if self.stage >= len(STAGES):
-            stages_part, off_axis = 3.0 * len(STAGES), 0.0
+        if self.stage >= len(self.stages):
+            stages_part, off_axis = 3.0 * len(self.stages), 0.0
         else:
-            axis, _ = STAGES[self.stage]
+            axis, _ = self.stages[self.stage]
             hold = HOLD_S if axis == "yaw" else LEVEL_HOLD_S
             stages_part = 3.0 * self.stage - abs(self.judge.err_deg()) / 90.0 + self.judge.held / hold
             off_axis = abs(s.roll) / 90.0 if axis == "yaw" else abs(self.judge.true_turned) / 90.0
@@ -419,7 +464,7 @@ class TasksDanceEnv(SubTaskEnv):
         return np.clip(obs, self.observation_space.low, self.observation_space.high)
 
     def _episode_info(self) -> dict:
-        return {"stops": self.stage}
+        return {"stops": self.stage, "style": self.judge.style.points}
 
     def scripted_mission(self) -> List:
         """No scripted dance (it's learned only); the baseline just holds station, for train.py's comparison."""

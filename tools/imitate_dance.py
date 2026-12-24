@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tasks_dance_env import ROLL_PAUSE_S, STAGES, TasksDanceEnv   # noqa: E402
+from tasks_dance_env import ROLL_PAUSE_S, TasksDanceEnv   # noqa: E402
 
 LOG_STD = -1.0   # The spread the checkpoint starts PPO with
 
@@ -36,8 +36,9 @@ def teacher_action(env: TasksDanceEnv) -> np.ndarray:
     It moves on from a stop only once the student's own stop_done says so: moving on the moment the
     judges counted, a step or two before stop_done, gave the same observation both labels, and the
     student, averaging them, pushed on at half strength."""
-    stage = min(env.stage, len(STAGES) - 1)
-    axis, angle = STAGES[stage]
+    stages = env.stages
+    stage = min(env.stage, len(stages) - 1)
+    axis, angle = stages[stage]
     b = env.builder
     want = angle if axis == "yaw" else 0.0
     off = env.turn_target - want
@@ -53,7 +54,7 @@ def teacher_action(env: TasksDanceEnv) -> np.ndarray:
             roll = 0.0
         return np.array([turn, 0.0, roll])
     err = angle - b.rolled
-    if stage == len(STAGES) - 1:   # Level again: the env's leveler settles it
+    if stage == len(stages) - 1:   # Level again: the env's leveler settles it
         roll = 0.0
     else:   # Each full roll starts deep: rolling uses all the vertical thrust and the sub rises
         starting = stage in (8, 12) and abs(b.rolled - (0.0 if stage == 8 else 360.0)) <= 20
@@ -151,7 +152,7 @@ def main():
     os.makedirs(run_dir, exist_ok=True)
     import json
     with open(os.path.join(run_dir, "config.json"), "w") as f:   # As train.py records it; the mission reads DANCE_ROLL
-        json.dump({"args": vars(args), "controller": {k: os.environ[k] for k in ("SUB_CONTROLLER", "DANCE_ROLL",
+        json.dump({"args": vars(args), "controller": {k: os.environ[k] for k in ("SUB_CONTROLLER", "DANCE_ROLL", "DANCE_PLAN",
                                                                               "MPC_YAW_PRIORITY") if k in os.environ}},
                   f, indent=2)
     path = os.path.join(run_dir, "best_model.zip")
